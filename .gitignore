@@ -1,9 +1,11 @@
-/path_remapper_app
-*.ko
+build/
 *.o
-*.o.d
-*.mod.*
-*.cmd
+*.ko
 *.mod
-*.symvers
+*.mod.c
+.*.cmd
+Module.symvers
 modules.order
+.module-common.o
+user/path-remapper
+kernel/pr_syscalls.h

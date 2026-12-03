@@ -1,30 +1,28 @@
-obj-m += path_remapper.o 
+# path-remapper: kernel module, userspace tool and tests.
+KDIR ?= /lib/modules/$(shell uname -r)/build
 
-path_remapper-y := module.o \
-	modules/open.o \
-	ftrace/ftrace_helper.o
+all: module user
 
-.PHONY: all kmod install fmt
+module:
+	$(MAKE) -C kernel KDIR=$(KDIR)
 
-all: kmod path_remapper_app
+# Linked statically so the binary can run in the minimal QEMU initramfs.
+user:
+	$(MAKE) -C user CFLAGS="-O2 -Wall -Wextra -Werror" LDFLAGS=-static
 
-# Run clang-format on source code
-fmt:
-	@echo "Running clang-format"
-	@clang-format -i $(FILES)
+glob-test:
+	$(CC) -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+		-o build/glob_test tests/glob_test.c kernel/pr_glob.c
+	build/glob_test
 
-install: kmod
-	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) modules_install
-
-debug: kmod
-	sudo rmmod path_remapper || true
-	sudo insmod path_remapper.ko
-
-kmod:
-	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) modules
-
-path_remapper_app: path_remapper_app.c
-	cc -o path_remapper_app $<
+check: all
+	@mkdir -p build
+	$(MAKE) glob-test
+	tests/run-qemu.sh
 
 clean:
-	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) clean
+	$(MAKE) -C kernel clean
+	$(MAKE) -C user clean
+	rm -rf build
+
+.PHONY: all module user glob-test check clean

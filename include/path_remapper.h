@@ -1,0 +1,127 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/*
+ * path-remapper: userspace <-> kernel ABI.
+ *
+ * The kernel module exposes /dev/path-remapper. All communication happens
+ * through the ioctls below, using fixed-size, NUL-terminated string buffers
+ * so that the structures have the same layout on every architecture.
+ */
+#ifndef _UAPI_PATH_REMAPPER_H
+#define _UAPI_PATH_REMAPPER_H
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+#include <linux/ioctl.h>
+#else
+#include <stdint.h>
+#include <sys/ioctl.h>
+typedef uint32_t __u32;
+typedef int32_t __s32;
+typedef uint64_t __u64;
+#endif
+
+#define PR_DEVICE_NAME		"path-remapper"
+#define PR_DEFAULT_CONFIG	"/etc/path-remapper"
+#define PR_CONFIG_ENV		"PATH_REMAPPER_CONFIG"
+#define PR_ABI_VERSION		3
+
+/*
+ * Every string field (including the terminating NUL) fits in this. Rules
+ * with longer fields are rejected when the configuration is parsed. The
+ * limit keeps every ioctl structure below the 16KiB _IOC_SIZE maximum.
+ */
+#define PR_STR_MAX		2048
+
+/*
+ * The <options> field is a ',' or '|' separated list of syscall names of the
+ * running kernel's native ABI (e.g. "openat,read"). It is stored as a bitmap
+ * indexed by syscall number: bit n of syscalls[] is
+ * (syscalls[n / 64] >> (n % 64)) & 1. Only the first pr_info.nr_syscalls
+ * bits can be set. Use PR_IOC_SYSCALL to translate numbers and names.
+ */
+#define PR_SYSCALL_BITS		1024
+#define PR_SYSCALL_WORDS	(PR_SYSCALL_BITS / 64)
+#define PR_SYSCALL_NAME_MAX	64
+
+struct pr_info {
+	__u32 abi_version;		/* out: PR_ABI_VERSION */
+	__u32 nr_rules;			/* out: number of loaded rules */
+	__u32 generation;		/* out: bumped on every (re)load */
+	__u32 nr_syscalls;		/* out: syscall numbers are < this */
+	__u64 nr_matches;		/* out: syscalls logged since load */
+	char source[PR_STR_MAX];	/* out: file the rules came from */
+};
+
+struct pr_rule_info {
+	__u32 index;			/* in: rule index, 0 .. nr_rules-1 */
+	__u32 line;			/* out: line number in the source file */
+	__u32 delimiter;		/* out: delimiter character of the line */
+	__u32 reserved;
+	__u64 syscalls[PR_SYSCALL_WORDS];	/* out: parsed <options> */
+	char prefix[PR_STR_MAX];
+	char path_glob[PR_STR_MAX];
+	char remapped_path[PR_STR_MAX];
+	char options_str[PR_STR_MAX];
+	char exe_glob[PR_STR_MAX];
+	char cmdline_glob[PR_STR_MAX];
+};
+
+/* pr_match.flags (in) */
+#define PR_MATCH_HAVE_EXE	(1U << 0)	/* exe[] is valid */
+#define PR_MATCH_HAVE_CMDLINE	(1U << 1)	/* cmdline[] is valid */
+#define PR_MATCH_HAVE_SYSCALL	(1U << 2)	/* syscall is valid */
+
+/* pr_match.result (out) */
+#define PR_RES_PREFIX		(1U << 0)	/* path starts with prefix */
+#define PR_RES_PATH		(1U << 1)	/* path matches path glob */
+#define PR_RES_EXE		(1U << 2)	/* exe matches exe glob */
+#define PR_RES_CMDLINE		(1U << 3)	/* cmdline matches cmdline glob */
+#define PR_RES_SYSCALL		(1U << 4)	/* syscall is in the rule's options */
+
+/*
+ * PR_IOC_MATCH looks for the first rule with index >= start whose prefix
+ * and path glob both match path[]. On success the ioctl returns 0 and fills
+ * index/result/remapped_path; if there is no further matching rule it fails
+ * with ENOENT. Callers iterate with start = index + 1 to get every match.
+ *
+ * The exe glob, cmdline glob and syscall list are only checked when the
+ * corresponding PR_MATCH_HAVE_* flag is set. cmdline is argv joined with
+ * single spaces; syscall is a native syscall number.
+ */
+struct pr_match {
+	__u32 flags;			/* in */
+	__u32 start;			/* in */
+	__u32 index;			/* out */
+	__u32 result;			/* out: PR_RES_* */
+	__u32 syscall;			/* in */
+	__u32 reserved;
+	char path[PR_STR_MAX];		/* in */
+	char exe[PR_STR_MAX];		/* in */
+	char cmdline[PR_STR_MAX];	/* in */
+	char remapped_path[PR_STR_MAX];	/* out */
+};
+
+/* PR_IOC_RELOAD: re-read path[] (or the current source if path[0] == 0). */
+struct pr_reload {
+	char path[PR_STR_MAX];
+};
+
+/*
+ * PR_IOC_SYSCALL translates between syscall names and numbers using the
+ * module's table. If name[0] is set, nr is filled in from name; otherwise
+ * name is filled in from nr. Fails with ENOENT for unknown names/numbers.
+ */
+struct pr_syscall {
+	__u32 nr;
+	__u32 reserved;
+	char name[PR_SYSCALL_NAME_MAX];
+};
+
+#define PR_IOC_MAGIC	0xB7
+#define PR_IOC_INFO	_IOR(PR_IOC_MAGIC, 1, struct pr_info)
+#define PR_IOC_GET_RULE	_IOWR(PR_IOC_MAGIC, 2, struct pr_rule_info)
+#define PR_IOC_MATCH	_IOWR(PR_IOC_MAGIC, 3, struct pr_match)
+#define PR_IOC_RELOAD	_IOW(PR_IOC_MAGIC, 4, struct pr_reload)
+#define PR_IOC_SYSCALL	_IOWR(PR_IOC_MAGIC, 5, struct pr_syscall)
+
+#endif /* _UAPI_PATH_REMAPPER_H */

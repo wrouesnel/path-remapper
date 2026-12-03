@@ -1,0 +1,11 @@
+#!/bin/sh
+# PID 1 of the QEMU test guest.
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /tmp
+echo 4 >/proc/sys/kernel/printk	# keep module log lines off the console
+sh /guest-tests.sh 2>&1
+echo "=== GUEST DONE"
+poweroff -f

@@ -1,0 +1,20 @@
+obj-m := path_remapper.o
+path_remapper-y := pr_main.o pr_glob.o pr_syscalls.o pr_hook.o
+
+# pr_syscalls.h lists the native syscalls of the kernel being built against,
+# one PR_SYSCALL(name) per line, sorted by name. It is extracted from the
+# __NR_* macros of <asm/unistd.h>, so it always matches the target kernel.
+# Compat ABIs (ia32, x32) and non-syscall helper macros are filtered out.
+filechk_syscalls = \
+	echo '\#include <asm/unistd.h>' | \
+	$(CPP) $(KBUILD_CPPFLAGS) $(LINUXINCLUDE) -dM -x c - | \
+	sed -n 's/^\#define __NR_\([a-z0-9_]*\) .*/\1/p' | \
+	grep -vE '^(syscalls|ia32_|x32_|3264_|arch_specific_syscall)' | \
+	LC_ALL=C sort -u | sed 's/.*/PR_SYSCALL(&)/'
+
+$(obj)/pr_syscalls.h: FORCE
+	$(call filechk,syscalls)
+
+$(obj)/pr_syscalls.o: $(obj)/pr_syscalls.h
+targets += pr_syscalls.h
+clean-files += pr_syscalls.h
