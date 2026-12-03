@@ -347,14 +347,29 @@ int pr_hooks_init(void)
 		}
 	}
 
+	/*
+	 * GCC may split getname_flags() into getname_flags() and a clone,
+	 * getname_flags.part.0, that getname() calls directly (Ubuntu's 6.8
+	 * kernels do): a kretprobe on getname_flags() then misses openat().
+	 * getname_flags() calls the clone too, so probe the clone alone if it
+	 * exists, and getname_flags() otherwise. Both return the struct
+	 * filename the handler wants.
+	 */
+	pr_getname_kretprobe.kp.symbol_name = "getname_flags.part.0";
 	ret = register_kretprobe(&pr_getname_kretprobe);
+	if (ret) {
+		pr_getname_kretprobe.kp.symbol_name = "getname_flags";
+		pr_getname_kretprobe.kp.addr = NULL;
+		ret = register_kretprobe(&pr_getname_kretprobe);
+	}
 	if (ret) {
 		pr_warn("cannot probe %s (%d); interception disabled\n",
 			pr_getname_kretprobe.kp.symbol_name, ret);
 		goto err_kprobes;
 	}
 
-	pr_info("intercepting syscalls (vfs_open/read/write, getname_flags)\n");
+	pr_info("intercepting syscalls (vfs_open/read/write, %s)\n",
+		pr_getname_kretprobe.kp.symbol_name);
 	return 0;
 
 err_kprobes:
