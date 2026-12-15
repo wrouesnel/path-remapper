@@ -92,6 +92,11 @@ expect_out '"applies": false' "rule reported as not applying"
 
 env sleep 60 &
 SLEEP_PID=$!
+# Until the child has exec'd sleep, /proc/PID/cmdline is this shell's or env's.
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ "$(tr '\0' ' ' </proc/$SLEEP_PID/cmdline 2>/dev/null)" = "sleep 60 " ] && break
+	usleep 100000
+done
 run readme_pid path-remapper --pid $SLEEP_PID /nix/d/cacerts
 expect_rc 1 "--pid: 'sleep 60' is not 'cat'"
 expect_out '"cmdline": "sleep 60"' "--pid reads /proc/PID/cmdline"
@@ -198,6 +203,12 @@ check_bad "trailing separator" "empty syscall name" ':/a/:/a/*:/b:read,:*:*:'
 check_bad "space in list" "unknown syscall ' write'" ':/a/:/a/*:/b:read, write:*:*:'
 check_bad "relative remap" "must be absolute" ':/a/:/a/*:b:read:*:*:'
 check_bad "empty glob" "line 1: empty path glob" ':/a/::/b:read:*:*:'
+check_bad "unknown access mode" "line 1: unknown access mode 'wx'" ':/a/:/a/*:/b:openat,access=wx:*:*:'
+check_bad "access mode case" "unknown access mode 'RO'" ':/a/:/a/*:/b:openat,access=RO:*:*:'
+check_bad "empty access mode" "unknown access mode ''" ':/a/:/a/*:/b:openat,access=:*:*:'
+check_bad "two access modes" "more than one access= option" ':/a/:/a/*:/b:access=ro,openat,access=rw:*:*:'
+check_bad "access without syscalls" "line 1: options name no syscall" ':/a/:/a/*:/b:access=rw:*:*:'
+check_bad "access key spelling" "unknown syscall 'access:rw'" '|/a/|/a/*|/b|openat,access:rw|*|*|'
 printf ':/a/:/a/*:/b:read:*:*:\n\n:/a/:/a/*:/b:bogus:*:*:\n' >/tmp/bad.conf
 dmesg -c >/dev/null
 env PATH_REMAPPER_CONFIG=/tmp/bad.conf insmod $KO 2>/dev/null && unload
@@ -372,6 +383,120 @@ env PATH_REMAPPER_CONFIG=/tmp/redir.conf insmod $KO intercept=1
 RC=$?; expect_rc 0 "insmod with intercept=1"
 cat /watch/target >"$OUT" 2>/dev/null
 expect_out 'REDIRECTED' "intercept=1 at load time redirects"
+unload
+
+# --- 10. access modes: which opens a redirect applies to ----------------------
+# A rule redirects only opens that read unless it says access=rw: an open that
+# writes, creates, truncates or appends, and an O_PATH open, goes to the path
+# the program named. open-test makes each open family syscall directly.
+OT=/bin/open-test
+# open(2) and creat(2) exist on x86_64, not on arm64 (asm-generic).
+case $(uname -m) in
+x86_64) RD_SC="open openat openat2"; WR_SC="open openat openat2 creat" ;;
+*)      RD_SC="openat openat2";      WR_SC="openat openat2" ;;
+esac
+SC_LIST=$(echo $WR_SC | tr ' ' ,)
+reset_files() { printf 'ORIGINAL\n' >/watch/target; printf 'REDIRECTED\n' >/watch/real; }
+reset_files
+# The second rule is kcm's nss-cacert rule in miniature: its target directory
+# doesn't exist in a chroot of an image layer being unpacked.
+cat >/tmp/acc-ro.conf <<'EOF2'
+:/watch/:/watch/target:/watch/real:SC_LIST:*:*:
+:/unpack/:/unpack/*-cacert/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:openat:::
+EOF2
+sed -i "s/SC_LIST/$SC_LIST/" /tmp/acc-ro.conf
+sed 's/:\*:\*:$/|access=rw:*:*:/; s/:openat:::$/:openat,access=rw:::/' /tmp/acc-ro.conf >/tmp/acc-rw.conf
+printf ':/watch/:/watch/target:/watch/real:access=ro,openat:*:*:\n' >/tmp/acc-ro2.conf
+dmesg -c >/dev/null
+# log_hits=0 keeps kernel lines (ignore_loglevel) out of the JSON on the
+# console; it is turned on where a check reads the log.
+LH=/sys/module/path_remapper/parameters/log_hits
+env PATH_REMAPPER_CONFIG=/tmp/acc-ro.conf insmod $KO intercept=1 log_hits=0
+RC=$?; expect_rc 0 "insmod for access modes"
+
+run access_ro path-remapper --dump
+expect_out '"access": "ro"' "access defaults to ro"
+
+echo 1 >$LH
+for sc in $RD_SC; do
+	$OT $sc r /watch/target >"$OUT" 2>&1
+	expect_out 'REDIRECTED' "ro: $sc O_RDONLY is redirected"
+done
+expect_dmesg "/watch/target -> /watch/real" "ro: read redirect logged"
+
+dmesg -c >/dev/null
+for sc in $WR_SC; do
+	reset_files
+	$OT $sc w /watch/target "WROTE-$sc" 2>/tmp/err
+	RC=$?; expect_rc 0 "ro: $sc O_WRONLY|O_CREAT|O_TRUNC succeeds"
+	cat /watch/real >"$OUT"
+	expect_out 'REDIRECTED' "ro: $sc write leaves the remapped file alone"
+	# Read the source back with the module bypassed (intercept=0).
+	echo 0 >/sys/module/path_remapper/parameters/intercept
+	cat /watch/target >"$OUT"
+	echo 1 >/sys/module/path_remapper/parameters/intercept
+	expect_out "WROTE-$sc" "ro: $sc write went to the named path"
+done
+if dmesg | grep -q "redirect:"; then fail "ro: a write open was redirected"; else pass "ro: no write open redirected"; fi
+echo 0 >$LH
+
+reset_files
+$OT openat a /watch/target APPENDED
+echo SHELL >>/watch/target
+echo 0 >/sys/module/path_remapper/parameters/intercept
+cat /watch/target >"$OUT"
+echo 1 >/sys/module/path_remapper/parameters/intercept
+expect_out 'APPENDED' "ro: O_APPEND goes to the named path"
+expect_out 'SHELL' "ro: shell >> goes to the named path"
+cat /watch/real >"$OUT"
+expect_no_out 'APPENDED' "ro: remapped file not appended to"
+
+$OT openat p /watch/target >"$OUT" 2>&1
+expect_out '/watch/target' "ro: O_PATH is not redirected"
+$OT openat2 p /watch/target >"$OUT" 2>&1
+expect_out '/watch/target' "ro: openat2 O_PATH is not redirected"
+
+# The podman layer unpack: in a chroot that has no remapped file, creating
+# the named file works, because the create isn't redirected.
+rm -rf /tmp/croot && mkdir -p /tmp/croot/unpack/aaaa-cacert
+$OT --chroot /tmp/croot openat w /unpack/aaaa-cacert/ca-bundle.crt INCHROOT 2>/tmp/err
+RC=$?; expect_rc 0 "ro: create inside an empty chroot succeeds"
+grep -q INCHROOT /tmp/croot/unpack/aaaa-cacert/ca-bundle.crt 2>/dev/null &&
+	pass "ro: file written inside the chroot" || fail "ro: file not written inside the chroot"
+# A chroot with its own remapped file reads that one (a Nix sandbox).
+mkdir -p /tmp/croot/etc/ssl/certs
+printf 'SANDBOX-BUNDLE\n' >/tmp/croot/etc/ssl/certs/ca-certificates.crt
+$OT --chroot /tmp/croot openat r /unpack/aaaa-cacert/ca-bundle.crt >"$OUT" 2>&1
+expect_out 'SANDBOX-BUNDLE' "ro: read in a chroot gets the chroot's remapped file"
+
+path-remapper --reload /tmp/acc-ro2.conf >/dev/null
+run access_ro2 path-remapper --dump
+expect_out '"access": "ro"' "explicit access=ro"
+expect_out '"options": ["openat"]' "access= is not a syscall"
+expect_out '"options_raw": "access=ro,openat"' "options_raw keeps access="
+
+# access=rw: every open is redirected, as before access modes.
+path-remapper --reload /tmp/acc-rw.conf >/dev/null
+run access_rw path-remapper --dump
+expect_out '"access": "rw"' "access=rw reported"
+reset_files
+$OT openat r /watch/target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "rw: reads redirected"
+$OT openat w /watch/target RWWRITE
+$OT openat2 a /watch/target RWAPPEND
+cat /watch/real >"$OUT"
+expect_out 'RWWRITE' "rw: openat write goes to the remapped file"
+expect_out 'RWAPPEND' "rw: openat2 append goes to the remapped file"
+echo 0 >/sys/module/path_remapper/parameters/intercept
+cat /watch/target >"$OUT"
+echo 1 >/sys/module/path_remapper/parameters/intercept
+expect_out 'ORIGINAL' "rw: named file untouched"
+$OT openat p /watch/target >"$OUT" 2>&1
+expect_out '/watch/real' "rw: O_PATH redirected"
+rm -rf /tmp/croot && mkdir -p /tmp/croot/unpack/aaaa-cacert
+$OT --chroot /tmp/croot openat w /unpack/aaaa-cacert/ca-bundle.crt INCHROOT 2>/tmp/err
+RC=$?; expect_rc 1 "rw: create in an empty chroot fails (the old behaviour)"
+grep -q "No such file or directory" /tmp/err && pass "rw: ENOENT in the chroot" || fail "rw: not ENOENT: $(cat /tmp/err)"
 unload
 
 [ -e /dev/path-remapper ] && fail "device still present after rmmod" || pass "device removed on rmmod"

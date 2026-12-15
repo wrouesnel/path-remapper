@@ -26,7 +26,8 @@ enum pr_field {
 struct pr_rule {
 	unsigned int line;
 	unsigned char delim;
-	DECLARE_BITMAP(syscalls, PR_NR_SYSCALLS);	/* parsed <options> */
+	u32 access;					/* PR_ACCESS_* it redirects */
+	DECLARE_BITMAP(syscalls, PR_NR_SYSCALLS);	/* syscalls of <options> */
 	char *field[PR_NR_FIELDS];			/* point into data[] */
 	char data[];
 };

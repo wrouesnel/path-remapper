@@ -12,12 +12,13 @@ KERNEL=${KERNEL:-/boot/vmlinuz-$KVER}
 BUILD=$ROOT/build
 KO=$ROOT/kernel/path_remapper.ko
 TOOL=$ROOT/user/path-remapper
+OPENTEST=$BUILD/open-test
 BUSYBOX=${BUSYBOX:-$(command -v busybox)}
 KDIR=${KDIR:-/lib/modules/$KVER/build}
 # Syscall numbers of the target kernel, to cross-check what the guest reports.
 UNISTD=$KDIR/arch/x86/include/generated/uapi/asm/unistd_64.h
 
-for f in "$KO" "$TOOL" "$UNISTD"; do
+for f in "$KO" "$TOOL" "$OPENTEST" "$UNISTD"; do
 	[ -f "$f" ] || { echo "missing $f; run 'make' first" >&2; exit 1; }
 done
 file -L "$BUSYBOX" | grep -q 'statically linked' ||
@@ -41,6 +42,7 @@ for applet in $("$BUSYBOX" --list); do
 	[ "$applet" = busybox ] || ln -sf busybox "$BUILD/initramfs/bin/$applet"
 done
 cp "$TOOL" "$BUILD/initramfs/bin/path-remapper"
+cp "$OPENTEST" "$BUILD/initramfs/bin/open-test"
 cp "$KO" "$BUILD/initramfs/path_remapper.ko"
 cp "$ROOT/tests/init" "$BUILD/initramfs/init"
 cp "$ROOT/tests/guest-tests.sh" "$BUILD/initramfs/guest-tests.sh"

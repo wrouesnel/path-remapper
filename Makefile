@@ -15,9 +15,15 @@ glob-test:
 		-o build/glob_test tests/glob_test.c kernel/pr_glob.c
 	build/glob_test
 
+# Opens a file with a chosen syscall and flags, for the access mode tests.
+open-test:
+	@mkdir -p build
+	$(CC) -O2 -Wall -Wextra -Werror -static -o build/open-test tests/open-test.c
+
 check: all
 	@mkdir -p build
 	$(MAKE) glob-test
+	$(MAKE) open-test
 	tests/run-qemu.sh
 
 clean:
@@ -25,4 +31,4 @@ clean:
 	$(MAKE) -C user clean
 	rm -rf build
 
-.PHONY: all module user glob-test check clean
+.PHONY: all module user glob-test open-test check clean

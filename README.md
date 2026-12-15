@@ -11,6 +11,17 @@ Example of using the file:
 :/nix/:/nix/**/cacerts:/etc/ssl/certs/java/cacerts:read:*:cat:
 ```
 
+A rule redirects only opens that read the file, unless its options say `access=rw`. This one makes
+programs that read Nix's CA bundle read the host's, while a program that creates or writes that
+path (say, an image layer being unpacked) writes the path it named:
+
+```
+:/nix/:/nix/store/*-nss-cacert-*/etc/ssl/certs/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt:openat:::
+```
+
+With `openat,access=rw` instead, every `openat` of the bundle, including a create or a write, would
+go to `/etc/ssl/certs/ca-certificates.crt`.
+
 The current configuration can be checked using the user-land `path-remapper` command to check if a supplied path
 would match:
 
@@ -32,7 +43,7 @@ kernel/pr_hook.c          module: kprobe-based syscall interception and logging
 kernel/pr_glob.c          glob matcher (also built on the host for unit tests)
 kernel/pr_syscalls.c      syscall name <-> number tables (from the generated pr_syscalls.h)
 user/path-remapper.c      userspace query tool (JSON output)
-tests/                    QEMU harness, guest test suite, glob unit tests
+tests/                    QEMU harness, guest test suite, glob unit tests, open-test helper
 ```
 
 Build and test (needs kernel headers, `busybox-static`, `qemu-system-x86`):
@@ -70,8 +81,9 @@ busybox `sh`, however, runs applets like `insmod` without `exec`, so there you'd
   endings are accepted.
 - `prefix`, `filepath glob`, `remapped path` and `options` must not be empty. `prefix` and
   `remapped path` must be absolute. An empty exe/cmdline glob matches any process.
-- `options` lists the syscalls the rule applies to, separated by `,` or `|` (e.g. `openat,read`).
-  Each name must be a native syscall of the kernel the module was built for, spelled exactly as in
+- `options` lists the syscalls the rule applies to, separated by `,` or `|` (e.g. `openat,read`),
+  and may hold one `access=<mode>` among them (see [Access modes](#access-modes)). At least one
+  syscall is required. Each name must be a native syscall of the kernel the module was built for, spelled exactly as in
   `__NR_<name>`: `read`, `openat`, `execve`. These are rejected: `exec`, `READ`, `sys_read`,
   compat-only names like `waitpid` on x86_64, and empty entries such as `read,,write` or `read,`.
   At build time Kbuild generates `kernel/pr_syscalls.h` from the target kernel's `<asm/unistd.h>`,
@@ -79,6 +91,8 @@ busybox `sh`, however, runs applets like `insmod` without `exec`, so there you'd
   sorted table. Each rule stores its syscalls as a bitmap indexed by syscall number
   (`DECLARE_BITMAP(syscalls, NR_syscalls)`, 59 bytes on x86_64), so checking a syscall is a
   single `test_bit()`. Duplicates collapse into one bit.
+- `access=` takes one of the modes below; any other value (`access=wx`, `access=RO`, `access=`),
+  or a second `access=`, makes the line invalid.
 - Each field is limited to 2047 bytes, so each ioctl struct stays below the 16 KiB `_IOC_SIZE` limit.
 - If any line is invalid, the whole file is rejected, and the reason and line number are logged
   to `dmesg`. A failed reload keeps the old rules.
@@ -86,18 +100,51 @@ busybox `sh`, however, runs applets like `insmod` without `exec`, so there you'd
   `**` does, and `**/` also matches zero directories (`/nix/**/cacerts` matches `/nix/cacerts`).
   In exe/cmdline globs `*` matches `/` too. The cmdline is argv joined with single spaces.
 
+### Access modes
+
+`access=` decides which opens of the **open family** (`open`, `openat`, `openat2`, `creat`) a
+rule redirects, by what the open does to the file:
+
+| mode | redirects                                                                    |
+|------|------------------------------------------------------------------------------|
+| `ro` | **default**. Only reads: `O_RDONLY` with none of `O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_TMPFILE` |
+| `rw` | every open, whatever its flags (the behaviour before access modes existed)   |
+
+So under `ro`, an open that writes, creates, truncates or appends goes to the path the program
+named, and so does an `O_PATH` open, and `creat()` is always one of these. An `O_PATH` descriptor
+can't read the file, but it can change it (`fchownat(..., AT_EMPTY_PATH)`, reopening through
+`/proc/self/fd` for writing), and unpackers use it after creating a file, so `ro` leaves it on the
+named path.
+
+The flags come from the syscall's own arguments as saved on syscall entry (`open`/`openat`'s
+`flags`). `openat2` passes them in a `struct open_how` in user memory, which the probe reads
+without faulting; if that fails, the open counts as unclassified, which only `rw` redirects (`ro`
+fails safe and leaves the path alone). Another thread can change `open_how` after the kernel has
+copied it, so for `openat2` the classification is the caller's word; this matters little, since
+the redirected open runs with the caller's own permissions on the remapped path.
+
+The mode applies only to the open family. Any other syscall a rule lists (`stat`, `execve`,
+`truncate`, ...) is redirected whatever its arguments, as before. The logging hooks honour the
+mode too: a write open of a file whose rule is `ro` isn't logged as a match.
+
+The modes are listed in one place, `PR_ACCESS_MODES` in `include/path_remapper.h`, as sets of
+classes (`PR_ACCESS_READ`, `PR_ACCESS_WRITE`, `PR_ACCESS_PATH`), so a new mode such as `wo` or
+`create` is one line there (plus a class, if it needs a finer one).
+
 ### ioctls on `/dev/path-remapper`
 
 | ioctl             | purpose                                                              |
 |-------------------|----------------------------------------------------------------------|
 | `PR_IOC_INFO`     | ABI version, rule count, source file, reload generation, match count |
-| `PR_IOC_GET_RULE` | fetch rule *n*: all six fields plus the syscall bitmap (`__u64[16]`) |
+| `PR_IOC_GET_RULE` | fetch rule *n*: all six fields, the syscall bitmap (`__u64[16]`) and the access mode (`access`, a `PR_ACCESS_*` set) |
 | `PR_IOC_MATCH`    | next rule at index >= `start` whose prefix and path glob match a path; optionally checks the exe/cmdline globs and a syscall number |
 | `PR_IOC_RELOAD`   | re-read the config (needs `CAP_SYS_ADMIN`)                           |
 | `PR_IOC_SYSCALL`  | syscall name -> number or number -> name, using the module's own table |
 
 The tool gets syscall names from the module with `PR_IOC_SYSCALL`, not from its own headers, so
-the names always match the table the rules were parsed with. The ABI version is 3.
+the names always match the table the rules were parsed with. `PR_IOC_MATCH` doesn't look at access
+modes: it says which rules match a path, not which opens they redirect. The ABI version is 4
+(version 4 added `pr_rule_info.access`, in the field that was `reserved`).
 
 ### Syscall interception
 
@@ -123,7 +170,8 @@ path_remapper: match: pid=275 comm=cat syscall=openat(257) path=/watch/target ru
 
 **Redirection (`intercept`, default `N`).** A kretprobe on `getname_flags()` sees the pathname of a
 path-taking syscall just after the kernel copies it in from userspace but *before* it is resolved.
-When a rule matches, the module overwrites that kernel-side pathname buffer in place with the rule's
+When a rule matches (including its [access mode](#access-modes), for an open), the module
+overwrites that kernel-side pathname buffer in place with the rule's
 remapped path, so the syscall goes on to operate on the remapped path. `getname_flags()` allocates a
 `PATH_MAX` buffer, and rule fields are shorter than that, so the overwrite always fits. This turns,
 for example, `openat("/watch/target")` into an open of `/watch/real`:
@@ -147,7 +195,9 @@ or fault:
 - The command line is read with `copy_from_user_nofault()`; if the pages are not resident the
   cmdline is treated as unavailable and rules that constrain it simply don't match.
 
-Limitations: interception covers native syscalls that reach those functions; the module still works
+Limitations: interception covers native syscalls that reach those functions. Compat syscalls (a
+32-bit program on a 64-bit kernel) are never matched: their numbers and arguments are another
+ABI's, and rules name native syscalls; the module still works
 as a queryable rule store if a probe cannot be attached. Redirection matches the raw path the
 program passed to the syscall (as `getname` sees it), so it applies to absolute paths — a relative
 path won't match the absolute `prefix`/`path glob`. Redirection only rewrites the path a syscall
@@ -186,6 +236,7 @@ Example output with the configuration above:
       "options": ["read"],
       "syscall_numbers": [0],
       "options_raw": "read",
+      "access": "ro",
       "exe_glob": "*",
       "cmdline_glob": "cat",
       "checks": {
@@ -204,7 +255,8 @@ Example output with the configuration above:
 ```
 
 `options` holds the syscall names decoded from the kernel's bitmap, in syscall-number order, and
-`syscall_numbers` holds their numbers. `null` in `checks` means the check wasn't evaluated because
+`syscall_numbers` holds their numbers. `access` is the rule's access mode (`ro` when the rule
+doesn't say). `options_raw` is the field as written, `access=` included. `null` in `checks` means the check wasn't evaluated because
 no exe, cmdline or syscall was given. `applies` is true when every evaluated check passed. The
 top-level `remapped_path` comes from the first rule that applies. `config.matches` is the running
 count of syscalls the kernel has logged as touching a matching file (see interception, above).

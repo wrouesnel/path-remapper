@@ -17,7 +17,9 @@
  * where <d> is the delimiter, i.e. the first character of the line, and
  * <options> lists the syscalls the rule applies to ("openat,read"). Syscall
  * names are validated against the kernel's native syscall table and stored
- * as a bitmap indexed by syscall number.
+ * as a bitmap indexed by syscall number. An "access=<mode>" option among
+ * them says which opens the rule redirects: "ro" (the default) only opens
+ * that read, "rw" every open.
  *
  * The rule table is exported read-only through ioctls on /dev/path-remapper
  * (see include/path_remapper.h); a privileged caller may also ask for the
@@ -95,10 +97,47 @@ static void pr_config_free(struct pr_config *cfg)
 	kfree(cfg);
 }
 
-/* Parse the ',' or '|' separated syscall names of <options> into @map. */
-static int pr_parse_syscalls(const char *s, unsigned long *map,
-			     unsigned int line)
+static const struct {
+	const char *name;
+	u32 access;
+} pr_access_modes[] = {
+#define PR_ACCESS_MODE(name, classes) { name, classes },
+	PR_ACCESS_MODES
+#undef PR_ACCESS_MODE
+};
+
+#define PR_ACCESS_KEY		"access="
+#define PR_ACCESS_KEY_LEN	(sizeof(PR_ACCESS_KEY) - 1)
+
+/* Parse the value of an "access=" option. */
+static int pr_parse_access(const char *s, size_t len, u32 *access,
+			   unsigned int line)
 {
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pr_access_modes); i++) {
+		if (strlen(pr_access_modes[i].name) == len &&
+		    !memcmp(pr_access_modes[i].name, s, len)) {
+			*access = pr_access_modes[i].access;
+			return 0;
+		}
+	}
+	pr_err("line %u: unknown access mode '%.*s'\n", line,
+	       (int)min_t(size_t, len, PR_SYSCALL_NAME_MAX), s);
+	return -EINVAL;
+}
+
+/*
+ * Parse <options>: ',' or '|' separated syscall names, into @map, and at
+ * most one "access=<mode>", into @access (PR_ACCESS_RO if there is none).
+ * At least one syscall is required.
+ */
+static int pr_parse_options(const char *s, unsigned long *map, u32 *access,
+			    unsigned int line)
+{
+	bool have_access = false, have_syscall = false;
+
+	*access = PR_ACCESS_RO;
 	for (;;) {
 		size_t len = strcspn(s, ",|");
 		int nr;
@@ -107,18 +146,40 @@ static int pr_parse_syscalls(const char *s, unsigned long *map,
 			pr_err("line %u: empty syscall name in options\n", line);
 			return -EINVAL;
 		}
-		nr = pr_syscall_lookup(s, len);
-		if (nr < 0) {
-			pr_err("line %u: unknown syscall '%.*s'\n", line,
-			       (int)min_t(size_t, len, PR_SYSCALL_NAME_MAX), s);
-			return -EINVAL;
+		if (len >= PR_ACCESS_KEY_LEN &&
+		    !memcmp(s, PR_ACCESS_KEY, PR_ACCESS_KEY_LEN)) {
+			if (have_access) {
+				pr_err("line %u: more than one access= option\n",
+				       line);
+				return -EINVAL;
+			}
+			nr = pr_parse_access(s + PR_ACCESS_KEY_LEN,
+					     len - PR_ACCESS_KEY_LEN, access,
+					     line);
+			if (nr)
+				return nr;
+			have_access = true;
+		} else {
+			nr = pr_syscall_lookup(s, len);
+			if (nr < 0) {
+				pr_err("line %u: unknown syscall '%.*s'\n", line,
+				       (int)min_t(size_t, len, PR_SYSCALL_NAME_MAX),
+				       s);
+				return -EINVAL;
+			}
+			__set_bit(nr, map);
+			have_syscall = true;
 		}
-		__set_bit(nr, map);
 		s += len;
 		if (!*s)
-			return 0;
+			break;
 		s++;	/* skip the separator; a trailing one is an error */
 	}
+	if (!have_syscall) {
+		pr_err("line %u: options name no syscall\n", line);
+		return -EINVAL;
+	}
+	return 0;
 }
 
 /* Parse one line (without its newline). Returns the new rule or ERR_PTR. */
@@ -186,7 +247,8 @@ static struct pr_rule *pr_parse_line(const char *line, size_t len,
 		*dst++ = '\0';
 	}
 
-	ret = pr_parse_syscalls(rule->field[F_OPTIONS], rule->syscalls, lineno);
+	ret = pr_parse_options(rule->field[F_OPTIONS], rule->syscalls,
+			       &rule->access, lineno);
 	if (ret) {
 		kfree(rule);
 		return ERR_PTR(ret);
@@ -419,6 +481,7 @@ static long pr_ioctl_get_rule(void __user *arg)
 		ri->line = r->line;
 		bitmap_to_arr64(ri->syscalls, r->syscalls, PR_NR_SYSCALLS);
 		ri->delimiter = r->delim;
+		ri->access = r->access;
 		strscpy(ri->prefix, r->field[F_PREFIX], PR_STR_MAX);
 		strscpy(ri->path_glob, r->field[F_PATH_GLOB], PR_STR_MAX);
 		strscpy(ri->remapped_path, r->field[F_REMAPPED], PR_STR_MAX);

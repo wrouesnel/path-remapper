@@ -37,6 +37,8 @@ for name, doc in blocks.items():
         if want != nrs or nrs != sorted(set(nrs)):
             failures.append(f"{name}: syscalls {names} reported as {nrs}, kernel has {want}")
         nsys += len(nrs)
+        if rule.get("access") not in ("ro", "rw"):
+            failures.append(f"{name}: rule access {rule.get('access')!r} is not a known mode")
     if doc.get("syscall") and syscalls.get(doc["syscall"]["name"]) != doc["syscall"]["nr"]:
         failures.append(f"{name}: --syscall {doc['syscall']} disagrees with the kernel")
 print(f"host: cross-checked {nsys} syscall numbers against {sys.argv[2]}")
@@ -74,6 +76,12 @@ expect("env_exe", lambda d: [m["applies"] for m in d["matches"]] == [False, True
        and d["remapped_path"] == "/srv/opt", "exe glob filtering")
 expect("env_star", lambda d: [m["index"] for m in d["matches"]] == [2], "* stays within a directory")
 expect("escape", lambda d: d["remapped_path"] == '/weird "quoted" \\ path', "JSON escaping round trip")
+expect("access_ro", lambda d: d["rules"][0]["access"] == "ro"
+       and "access" not in d["rules"][0]["options_raw"], "access defaults to ro")
+expect("access_ro2", lambda d: d["rules"][0]["access"] == "ro" and d["rules"][0]["options"] == ["openat"],
+       "explicit access=ro is not a syscall")
+expect("access_rw", lambda d: d["rules"][0]["access"] == "rw" and d["rules"][1]["access"] == "rw"
+       and d["rules"][0]["options"] == ["open", "creat", "openat", "openat2"], "access=rw")
 expect("intercept_before", lambda d: d["config"]["matches"] == 0, "no interceptions before any access")
 expect("intercept_after", lambda d: d["config"]["matches"] > 0, "interceptions counted after a matching access")
 

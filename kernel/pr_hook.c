@@ -23,8 +23,10 @@
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/compat.h>
 #include <linux/dcache.h>
 #include <linux/err.h>
+#include <linux/fcntl.h>
 #include <linux/fs.h>
 #include <linux/kprobes.h>
 #include <linux/limits.h>
@@ -39,6 +41,10 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/unistd.h>
+#ifdef __NR_openat2
+#include <linux/openat2.h>
+#endif
 
 #include <asm/ptrace.h>
 #include <asm/syscall.h>
@@ -110,8 +116,11 @@ static const char *read_cmdline(struct mm_struct *mm, char *buf, size_t bufsz)
 /*
  * Common entry checks for both hooks. Returns this CPU's scratch and the
  * current syscall number in *nr, or NULL if the context is not interesting
- * (interrupt, kernel thread, or not in a syscall). Runs with preemption
- * disabled, so the per-CPU scratch pointer is stable.
+ * (interrupt, kernel thread, not in a syscall, or in a compat syscall).
+ * Runs with preemption disabled, so the per-CPU scratch pointer is stable.
+ *
+ * Rules name native syscalls, so a compat (32-bit) syscall, whose number and
+ * argument layout are another ABI's, is never matched.
  */
 static struct pr_scratch *pr_enter(int *nr)
 {
@@ -119,15 +128,98 @@ static struct pr_scratch *pr_enter(int *nr)
 		return NULL;
 	if (!current->mm || (current->flags & PF_KTHREAD))
 		return NULL;
+	if (in_compat_syscall())
+		return NULL;
 	*nr = syscall_get_nr(current, task_pt_regs(current));
 	if (*nr < 0 || *nr >= PR_NR_SYSCALLS)
 		return NULL;
 	return pr_scratch[smp_processor_id()];
 }
 
+/* pr_open_access() of a syscall outside the open family. */
+#define PR_NOT_AN_OPEN		0
+/* ...of an open whose flags could not be read: no mode but "rw" takes it. */
+#define PR_ACCESS_UNKNOWN	(1U << 31)
+static_assert(!(PR_ACCESS_ALL & PR_ACCESS_UNKNOWN));
+
+/* The PR_ACCESS_* class of an open with these open(2) flags. */
+static u32 pr_open_class(u64 flags)
+{
+	if (flags & O_PATH)
+		return PR_ACCESS_PATH;
+	if ((flags & O_ACCMODE) == O_RDONLY &&
+	    !(flags & (O_CREAT | O_TRUNC | O_APPEND | __O_TMPFILE)))
+		return PR_ACCESS_READ;
+	return PR_ACCESS_WRITE;
+}
+
+/*
+ * Classify the current syscall, number @nr, by what it does to the file it
+ * opens: PR_NOT_AN_OPEN outside the open family, else a PR_ACCESS_* class,
+ * or PR_ACCESS_UNKNOWN if its flags can't be read.
+ *
+ * The flags come from the syscall's own arguments, saved in the task's
+ * pt_regs on entry, so they are the values the syscall was called with.
+ * openat2() passes them in a struct open_how in user memory, read without
+ * faulting (we are in atomic context); if that fails the open is unknown.
+ * Another thread could change that memory after the kernel copied it in,
+ * so openat2's class is the caller's word; the redirect's target is opened
+ * with the caller's own permissions either way.
+ */
+static u32 pr_open_access(int nr)
+{
+	unsigned long args[6];
+
+	switch (nr) {
+#ifdef __NR_open
+	case __NR_open:		/* open(path, flags, mode) */
+#endif
+	case __NR_openat:	/* openat(dfd, path, flags, mode) */
+#ifdef __NR_openat2
+	case __NR_openat2:	/* openat2(dfd, path, how, size) */
+#endif
+		break;
+#ifdef __NR_creat
+	case __NR_creat:	/* creat(path, mode): O_CREAT|O_WRONLY|O_TRUNC */
+		return PR_ACCESS_WRITE;
+#endif
+	default:
+		return PR_NOT_AN_OPEN;
+	}
+
+	syscall_get_arguments(current, task_pt_regs(current), args);
+#ifdef __NR_open
+	if (nr == __NR_open)
+		return pr_open_class((unsigned int)args[1]);
+#endif
+#ifdef __NR_openat2
+	if (nr == __NR_openat2) {
+		u64 flags;
+
+		if (args[3] < offsetofend(struct open_how, flags) ||
+		    copy_from_user_nofault(&flags,
+				(const void __user *)(args[2] +
+				offsetof(struct open_how, flags)),
+				sizeof(flags)))
+			return PR_ACCESS_UNKNOWN;
+		return pr_open_class(flags);
+	}
+#endif
+	/* open()'s and openat()'s flags are an int: drop what's above it. */
+	return pr_open_class((unsigned int)args[2]);
+}
+
+/* Does rule @r redirect an access of class @cls (see pr_open_access())? */
+static bool pr_access_ok(const struct pr_rule *r, u32 cls)
+{
+	return cls == PR_NOT_AN_OPEN || r->access == PR_ACCESS_ALL ||
+	       (r->access & cls);
+}
+
 /*
  * Find the first rule that fully matches @path for syscall @nr in the current
- * task's context (prefix, path glob, syscall bit, and the exe/cmdline globs).
+ * task's context (prefix, path glob, syscall bit, access mode, and the
+ * exe/cmdline globs).
  * Returns the rule and stores its index in *idx, or NULL. Caller must hold
  * rcu_read_lock() and provide scratch @s (also used for the exe/cmdline text).
  */
@@ -139,6 +231,7 @@ static struct pr_rule *pr_find_rule(struct pr_config *cfg, const char *path,
 	const char *exe = NULL, *cmdline;
 	struct file *exe_file;
 	unsigned int i;
+	u32 cls = pr_open_access(nr);
 
 	exe_file = rcu_dereference(mm->exe_file);
 	if (exe_file) {
@@ -155,6 +248,8 @@ static struct pr_rule *pr_find_rule(struct pr_config *cfg, const char *path,
 		const char *cg = r->field[F_CMDLINE_GLOB];
 
 		if (!test_bit(nr, r->syscalls))
+			continue;
+		if (!pr_access_ok(r, cls))
 			continue;
 		if (strncmp(path, prefix, strlen(prefix)))
 			continue;

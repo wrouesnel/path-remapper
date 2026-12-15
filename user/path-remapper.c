@@ -188,6 +188,18 @@ static int syscall_nr(int fd, const char *name)
 	return (int)sc.nr;
 }
 
+/* The "access=" mode name of a rule's PR_ACCESS_* set ("ro", "rw", ...). */
+static const char *access_name(unsigned int access)
+{
+	static char buf[16];
+
+#define PR_ACCESS_MODE(name, classes) if (access == (classes)) return name;
+	PR_ACCESS_MODES
+#undef PR_ACCESS_MODE
+	snprintf(buf, sizeof(buf), "0x%x", access);
+	return buf;
+}
+
 static bool rule_has_syscall(const struct pr_rule_info *ri, unsigned int nr)
 {
 	return nr < PR_SYSCALL_BITS && (ri->syscalls[nr / 64] >> (nr % 64)) & 1;
@@ -261,6 +273,8 @@ static void print_rule(int fd, int indent, const struct pr_rule_info *ri,
 	}
 	puts("],");
 	json_kv_str(in, "options_raw", ri->options_str, false);
+	/* Which opens of the open family the rule redirects. */
+	json_kv_str(in, "access", access_name(ri->access), false);
 	json_kv_str(in, "exe_glob", ri->exe_glob, false);
 	json_kv_str(in, "cmdline_glob", ri->cmdline_glob, !checks);
 	if (checks) {

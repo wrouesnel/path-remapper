@@ -23,7 +23,7 @@ typedef uint64_t __u64;
 #define PR_DEVICE_NAME		"path-remapper"
 #define PR_DEFAULT_CONFIG	"/etc/path-remapper"
 #define PR_CONFIG_ENV		"PATH_REMAPPER_CONFIG"
-#define PR_ABI_VERSION		3
+#define PR_ABI_VERSION		4
 
 /*
  * Every string field (including the terminating NUL) fits in this. Rules
@@ -34,7 +34,8 @@ typedef uint64_t __u64;
 
 /*
  * The <options> field is a ',' or '|' separated list of syscall names of the
- * running kernel's native ABI (e.g. "openat,read"). It is stored as a bitmap
+ * running kernel's native ABI (e.g. "openat,read"), plus at most one
+ * "access=<mode>" (see PR_ACCESS_*). The syscalls are stored as a bitmap
  * indexed by syscall number: bit n of syscalls[] is
  * (syscalls[n / 64] >> (n % 64)) & 1. Only the first pr_info.nr_syscalls
  * bits can be set. Use PR_IOC_SYSCALL to translate numbers and names.
@@ -42,6 +43,40 @@ typedef uint64_t __u64;
 #define PR_SYSCALL_BITS		1024
 #define PR_SYSCALL_WORDS	(PR_SYSCALL_BITS / 64)
 #define PR_SYSCALL_NAME_MAX	64
+
+/*
+ * Which opens a rule redirects, by what they do to the file. Only syscalls
+ * of the open family (open, openat, openat2, creat) are classified; every
+ * other syscall a rule lists is redirected whatever its arguments.
+ *
+ *   PR_ACCESS_READ   O_RDONLY, with none of O_CREAT, O_TRUNC, O_APPEND or
+ *                    O_TMPFILE: the open can only read the file.
+ *   PR_ACCESS_WRITE  any other open that is not O_PATH: it may write,
+ *                    create, truncate or append (creat() is always one).
+ *   PR_ACCESS_PATH   O_PATH: only a handle to the inode, no data access.
+ *
+ * pr_rule_info.access is the set of classes the rule redirects, set by the
+ * rule's "access=" option. A rule that redirects every class (PR_ACCESS_ALL,
+ * "access=rw") doesn't look at the flags at all, so it also redirects opens
+ * whose flags could not be read; any other mode redirects only opens it
+ * could classify.
+ */
+#define PR_ACCESS_READ		(1U << 0)
+#define PR_ACCESS_WRITE		(1U << 1)
+#define PR_ACCESS_PATH		(1U << 2)
+#define PR_ACCESS_ALL		(PR_ACCESS_READ | PR_ACCESS_WRITE | PR_ACCESS_PATH)
+
+#define PR_ACCESS_RO		PR_ACCESS_READ		/* "access=ro", the default */
+#define PR_ACCESS_RW		PR_ACCESS_ALL		/* "access=rw" */
+
+/*
+ * The modes "access=" accepts, as PR_ACCESS_MODE(name, classes). A new mode
+ * (say "wo" or "create") is a new line here, plus a class above if it needs
+ * one; the parser, the tool's JSON output and the docs take names from it.
+ */
+#define PR_ACCESS_MODES \
+	PR_ACCESS_MODE("ro", PR_ACCESS_RO) \
+	PR_ACCESS_MODE("rw", PR_ACCESS_RW)
 
 struct pr_info {
 	__u32 abi_version;		/* out: PR_ABI_VERSION */
@@ -56,8 +91,8 @@ struct pr_rule_info {
 	__u32 index;			/* in: rule index, 0 .. nr_rules-1 */
 	__u32 line;			/* out: line number in the source file */
 	__u32 delimiter;		/* out: delimiter character of the line */
-	__u32 reserved;
-	__u64 syscalls[PR_SYSCALL_WORDS];	/* out: parsed <options> */
+	__u32 access;			/* out: PR_ACCESS_* the rule redirects */
+	__u64 syscalls[PR_SYSCALL_WORDS];	/* out: syscalls of <options> */
 	char prefix[PR_STR_MAX];
 	char path_glob[PR_STR_MAX];
 	char remapped_path[PR_STR_MAX];
