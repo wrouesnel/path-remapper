@@ -19,7 +19,9 @@
  * names are validated against the kernel's native syscall table and stored
  * as a bitmap indexed by syscall number. An "access=<mode>" option among
  * them says which opens the rule redirects: "ro" (the default) only opens
- * that read, "rw" every open.
+ * that read, "rw" every open. A "scope=<scope>" option says which processes
+ * it redirects: "host" (the default) only those in the host's mount
+ * namespace and root directory, "all" every process.
  *
  * The rule table is exported read-only through ioctls on /dev/path-remapper
  * (see include/path_remapper.h); a privileged caller may also ask for the
@@ -97,47 +99,82 @@ static void pr_config_free(struct pr_config *cfg)
 	kfree(cfg);
 }
 
-static const struct {
+/* A value a keyed option ("access=", "scope=") accepts, and what it means. */
+struct pr_opt_value {
 	const char *name;
-	u32 access;
-} pr_access_modes[] = {
+	u32 value;
+};
+
+static const struct pr_opt_value pr_access_modes[] = {
 #define PR_ACCESS_MODE(name, classes) { name, classes },
 	PR_ACCESS_MODES
 #undef PR_ACCESS_MODE
 };
 
-#define PR_ACCESS_KEY		"access="
-#define PR_ACCESS_KEY_LEN	(sizeof(PR_ACCESS_KEY) - 1)
+static const struct pr_opt_value pr_scopes[] = {
+#define PR_SCOPE(name, scope) { name, scope },
+	PR_SCOPES
+#undef PR_SCOPE
+};
 
-/* Parse the value of an "access=" option. */
-static int pr_parse_access(const char *s, size_t len, u32 *access,
-			   unsigned int line)
+/*
+ * The "<key>=<value>" options <options> may hold, each at most once, besides
+ * the syscall names. what names the value in error messages.
+ */
+static const struct pr_opt_key {
+	const char *key;		/* with its '=' */
+	const char *what;
+	const struct pr_opt_value *values;
+	unsigned int nr_values;
+	u32 dflt;			/* when the rule doesn't say */
+	size_t offset;			/* of the u32 in struct pr_rule */
+} pr_opt_keys[] = {
+	{ "access=", "access mode", pr_access_modes,
+	  ARRAY_SIZE(pr_access_modes), PR_ACCESS_RO,
+	  offsetof(struct pr_rule, access) },
+	{ "scope=", "scope", pr_scopes, ARRAY_SIZE(pr_scopes), PR_SCOPE_HOST,
+	  offsetof(struct pr_rule, scope) },
+};
+
+static u32 *pr_opt_field(struct pr_rule *rule, const struct pr_opt_key *k)
+{
+	return (u32 *)((char *)rule + k->offset);
+}
+
+/* Parse the value of option @k. */
+static int pr_parse_opt_value(const struct pr_opt_key *k, const char *s,
+			      size_t len, u32 *out, unsigned int line)
 {
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(pr_access_modes); i++) {
-		if (strlen(pr_access_modes[i].name) == len &&
-		    !memcmp(pr_access_modes[i].name, s, len)) {
-			*access = pr_access_modes[i].access;
+	for (i = 0; i < k->nr_values; i++) {
+		if (strlen(k->values[i].name) == len &&
+		    !memcmp(k->values[i].name, s, len)) {
+			*out = k->values[i].value;
 			return 0;
 		}
 	}
-	pr_err("line %u: unknown access mode '%.*s'\n", line,
+	pr_err("line %u: unknown %s '%.*s'\n", line, k->what,
 	       (int)min_t(size_t, len, PR_SYSCALL_NAME_MAX), s);
 	return -EINVAL;
 }
 
 /*
- * Parse <options>: ',' or '|' separated syscall names, into @map, and at
- * most one "access=<mode>", into @access (PR_ACCESS_RO if there is none).
+ * Parse <options> of @rule: ',' or '|' separated syscall names, into
+ * rule->syscalls, and at most one of each pr_opt_keys[] option ("access=",
+ * "scope="), into its field of @rule (the key's default if there is none).
  * At least one syscall is required.
  */
-static int pr_parse_options(const char *s, unsigned long *map, u32 *access,
-			    unsigned int line)
+static int pr_parse_options(struct pr_rule *rule, unsigned int line)
 {
-	bool have_access = false, have_syscall = false;
+	const char *s = rule->field[F_OPTIONS];
+	unsigned long have_key = 0;
+	bool have_syscall = false;
+	unsigned int k;
 
-	*access = PR_ACCESS_RO;
+	static_assert(ARRAY_SIZE(pr_opt_keys) <= BITS_PER_LONG);
+	for (k = 0; k < ARRAY_SIZE(pr_opt_keys); k++)
+		*pr_opt_field(rule, &pr_opt_keys[k]) = pr_opt_keys[k].dflt;
 	for (;;) {
 		size_t len = strcspn(s, ",|");
 		int nr;
@@ -146,19 +183,25 @@ static int pr_parse_options(const char *s, unsigned long *map, u32 *access,
 			pr_err("line %u: empty syscall name in options\n", line);
 			return -EINVAL;
 		}
-		if (len >= PR_ACCESS_KEY_LEN &&
-		    !memcmp(s, PR_ACCESS_KEY, PR_ACCESS_KEY_LEN)) {
-			if (have_access) {
-				pr_err("line %u: more than one access= option\n",
-				       line);
+		for (k = 0; k < ARRAY_SIZE(pr_opt_keys); k++) {
+			size_t klen = strlen(pr_opt_keys[k].key);
+
+			if (len >= klen && !memcmp(s, pr_opt_keys[k].key, klen))
+				break;
+		}
+		if (k < ARRAY_SIZE(pr_opt_keys)) {
+			const struct pr_opt_key *key = &pr_opt_keys[k];
+			size_t klen = strlen(key->key);
+
+			if (__test_and_set_bit(k, &have_key)) {
+				pr_err("line %u: more than one %s option\n",
+				       line, key->key);
 				return -EINVAL;
 			}
-			nr = pr_parse_access(s + PR_ACCESS_KEY_LEN,
-					     len - PR_ACCESS_KEY_LEN, access,
-					     line);
+			nr = pr_parse_opt_value(key, s + klen, len - klen,
+						pr_opt_field(rule, key), line);
 			if (nr)
 				return nr;
-			have_access = true;
 		} else {
 			nr = pr_syscall_lookup(s, len);
 			if (nr < 0) {
@@ -167,7 +210,7 @@ static int pr_parse_options(const char *s, unsigned long *map, u32 *access,
 				       s);
 				return -EINVAL;
 			}
-			__set_bit(nr, map);
+			__set_bit(nr, rule->syscalls);
 			have_syscall = true;
 		}
 		s += len;
@@ -247,8 +290,7 @@ static struct pr_rule *pr_parse_line(const char *line, size_t len,
 		*dst++ = '\0';
 	}
 
-	ret = pr_parse_options(rule->field[F_OPTIONS], rule->syscalls,
-			       &rule->access, lineno);
+	ret = pr_parse_options(rule, lineno);
 	if (ret) {
 		kfree(rule);
 		return ERR_PTR(ret);
@@ -482,6 +524,7 @@ static long pr_ioctl_get_rule(void __user *arg)
 		bitmap_to_arr64(ri->syscalls, r->syscalls, PR_NR_SYSCALLS);
 		ri->delimiter = r->delim;
 		ri->access = r->access;
+		ri->scope = r->scope;
 		strscpy(ri->prefix, r->field[F_PREFIX], PR_STR_MAX);
 		strscpy(ri->path_glob, r->field[F_PATH_GLOB], PR_STR_MAX);
 		strscpy(ri->remapped_path, r->field[F_REMAPPED], PR_STR_MAX);
@@ -715,10 +758,13 @@ static int __init pr_init(void)
 		pr_warn("no configuration, starting with an empty rule table\n");
 	}
 	pr_install(cfg);
+	/* The loader's root is the host's: record it before any hook runs. */
+	pr_scope_init();
 
 	ret = misc_register(&pr_miscdev);
 	if (ret) {
 		pr_install(NULL);
+		pr_scope_exit();
 		goto out;
 	}
 
@@ -734,6 +780,7 @@ static void __exit pr_exit(void)
 	pr_hooks_exit();
 	misc_deregister(&pr_miscdev);
 	pr_install(NULL);
+	pr_scope_exit();
 }
 
 module_init(pr_init);

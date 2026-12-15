@@ -28,15 +28,18 @@
 #include <linux/err.h>
 #include <linux/fcntl.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/kprobes.h>
 #include <linux/limits.h>
 #include <linux/mm.h>
+#include <linux/nsproxy.h>
 #include <linux/path.h>
 #include <linux/percpu.h>
 #include <linux/printk.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -217,9 +220,86 @@ static bool pr_access_ok(const struct pr_rule *r, u32 cls)
 }
 
 /*
+ * The host, for "scope=host" rules: the initial mount namespace (init_task's,
+ * which lives as long as the kernel, so the pointer needs no reference) and
+ * the root directory of the process that loaded the module, pinned with a
+ * reference until unload. pr_host_valid is false when the loader wasn't in
+ * the initial mount namespace: then no process is the host, and host-scoped
+ * rules redirect nothing (they fail safe, leaving paths alone).
+ */
+static struct path pr_host_root;
+static bool pr_host_valid;
+
+void pr_scope_init(void)
+{
+	struct fs_struct *fs = current->fs;
+
+	if (!fs || !current->nsproxy ||
+	    current->nsproxy->mnt_ns != init_task.nsproxy->mnt_ns) {
+		pr_warn("not loaded from the initial mount namespace: scope=host rules will redirect nothing\n");
+		return;
+	}
+	get_fs_root(fs, &pr_host_root);
+	pr_host_valid = true;
+}
+
+void pr_scope_exit(void)
+{
+	if (pr_host_valid) {
+		pr_host_valid = false;
+		path_put(&pr_host_root);
+	}
+}
+
+/*
+ * Is current the host: in the initial mount namespace, with the loader's root
+ * directory as its root? Only current changes current->nsproxy and
+ * current->fs (and only to NULL on exit), so both are read without
+ * task_lock(). fs->root can change under us (chroot(2) by another thread
+ * sharing fs), so it is read in an fs->seq read section, without taking the
+ * lock: we may be in atomic context, and only compare pointers, never follow
+ * them. pr_host_root holds references, so an equal pointer is that very mount
+ * and dentry, never a reused one.
+ */
+static bool pr_current_is_host(void)
+{
+	struct nsproxy *ns = current->nsproxy;
+	struct fs_struct *fs = current->fs;
+	unsigned int seq;
+	bool same;
+
+	if (!READ_ONCE(pr_host_valid) || !ns || !fs ||
+	    ns->mnt_ns != init_task.nsproxy->mnt_ns)
+		return false;
+	do {
+		seq = read_seqbegin(&fs->seq);
+		same = path_equal(&fs->root, &pr_host_root);
+	} while (read_seqretry(&fs->seq, seq));
+	return same;
+}
+
+/*
+ * Does rule @r apply to current? *host caches pr_current_is_host() across
+ * the rules of one lookup: -1 until it is first needed.
+ */
+static bool pr_scope_ok(const struct pr_rule *r, int *host)
+{
+	switch (r->scope) {
+	case PR_SCOPE_ALL:
+		return true;
+	case PR_SCOPE_HOST:
+		if (*host < 0)
+			*host = pr_current_is_host();
+		return *host;
+	default:
+		return false;
+	}
+}
+
+/*
  * Find the first rule that fully matches @path for syscall @nr in the current
- * task's context (prefix, path glob, syscall bit, access mode, and the
- * exe/cmdline globs).
+ * task's context (prefix, path glob, syscall bit, access mode, the
+ * exe/cmdline globs, and scope).
  * Returns the rule and stores its index in *idx, or NULL. Caller must hold
  * rcu_read_lock() and provide scratch @s (also used for the exe/cmdline text).
  */
@@ -232,6 +312,7 @@ static struct pr_rule *pr_find_rule(struct pr_config *cfg, const char *path,
 	struct file *exe_file;
 	unsigned int i;
 	u32 cls = pr_open_access(nr);
+	int host = -1;
 
 	exe_file = rcu_dereference(mm->exe_file);
 	if (exe_file) {
@@ -262,6 +343,8 @@ static struct pr_rule *pr_find_rule(struct pr_config *cfg, const char *path,
 		if (*eg && (!exe || !glob_ok(eg, exe, false, &s->glob)))
 			continue;
 		if (*cg && (!cmdline || !glob_ok(cg, cmdline, false, &s->glob)))
+			continue;
+		if (!pr_scope_ok(r, &host))
 			continue;
 
 		*idx = i;

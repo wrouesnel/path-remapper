@@ -200,6 +200,18 @@ static const char *access_name(unsigned int access)
 	return buf;
 }
 
+/* The "scope=" name of a rule's PR_SCOPE_* value ("host", "all", ...). */
+static const char *scope_name(unsigned int scope)
+{
+	static char buf[16];
+
+#define PR_SCOPE(name, value) if (scope == (value)) return name;
+	PR_SCOPES
+#undef PR_SCOPE
+	snprintf(buf, sizeof(buf), "%u", scope);
+	return buf;
+}
+
 static bool rule_has_syscall(const struct pr_rule_info *ri, unsigned int nr)
 {
 	return nr < PR_SYSCALL_BITS && (ri->syscalls[nr / 64] >> (nr % 64)) & 1;
@@ -275,6 +287,8 @@ static void print_rule(int fd, int indent, const struct pr_rule_info *ri,
 	json_kv_str(in, "options_raw", ri->options_str, false);
 	/* Which opens of the open family the rule redirects. */
 	json_kv_str(in, "access", access_name(ri->access), false);
+	/* Which processes it redirects, by mount namespace and root. */
+	json_kv_str(in, "scope", scope_name(ri->scope), false);
 	json_kv_str(in, "exe_glob", ri->exe_glob, false);
 	json_kv_str(in, "cmdline_glob", ri->cmdline_glob, !checks);
 	if (checks) {

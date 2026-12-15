@@ -27,6 +27,7 @@ struct pr_rule {
 	unsigned int line;
 	unsigned char delim;
 	u32 access;					/* PR_ACCESS_* it redirects */
+	u32 scope;					/* PR_SCOPE_* it applies in */
 	DECLARE_BITMAP(syscalls, PR_NR_SYSCALLS);	/* syscalls of <options> */
 	char *field[PR_NR_FIELDS];			/* point into data[] */
 	char data[];
@@ -56,5 +57,10 @@ void pr_account_match(void);
  * load; it logs and continues if a probe cannot be attached. */
 int pr_hooks_init(void);
 void pr_hooks_exit(void);
+
+/* The host scope (pr_hook.c): pr_scope_init() records the loading process's
+ * root as the host's, from init_module(); pr_scope_exit() drops it. */
+void pr_scope_init(void);
+void pr_scope_exit(void);
 
 #endif /* _PR_INTERNAL_H */

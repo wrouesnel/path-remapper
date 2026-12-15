@@ -39,6 +39,8 @@ for name, doc in blocks.items():
         nsys += len(nrs)
         if rule.get("access") not in ("ro", "rw"):
             failures.append(f"{name}: rule access {rule.get('access')!r} is not a known mode")
+        if rule.get("scope") not in ("host", "all"):
+            failures.append(f"{name}: rule scope {rule.get('scope')!r} is not a known scope")
     if doc.get("syscall") and syscalls.get(doc["syscall"]["name"]) != doc["syscall"]["nr"]:
         failures.append(f"{name}: --syscall {doc['syscall']} disagrees with the kernel")
 print(f"host: cross-checked {nsys} syscall numbers against {sys.argv[2]}")
@@ -82,6 +84,13 @@ expect("access_ro2", lambda d: d["rules"][0]["access"] == "ro" and d["rules"][0]
        "explicit access=ro is not a syscall")
 expect("access_rw", lambda d: d["rules"][0]["access"] == "rw" and d["rules"][1]["access"] == "rw"
        and d["rules"][0]["options"] == ["open", "creat", "openat", "openat2"], "access=rw")
+expect("access_ro", lambda d: d["rules"][0]["scope"] == "host"
+       and "scope" not in d["rules"][0]["options_raw"], "scope defaults to host")
+expect("scope_all", lambda d: [r["scope"] for r in d["rules"]] == ["all", "all"]
+       and [r["access"] for r in d["rules"]] == ["rw", "rw"]
+       and "openat" in d["rules"][1]["options"], "scope=all with access=rw")
+expect("scope_mixed", lambda d: [r["scope"] for r in d["rules"]] == ["host", "all"]
+       and [r["options"] for r in d["rules"]] == [["openat"], ["openat"]], "scope=all is not a syscall")
 expect("intercept_before", lambda d: d["config"]["matches"] == 0, "no interceptions before any access")
 expect("intercept_after", lambda d: d["config"]["matches"] > 0, "interceptions counted after a matching access")
 

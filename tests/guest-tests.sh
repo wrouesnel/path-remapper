@@ -209,6 +209,11 @@ check_bad "empty access mode" "unknown access mode ''" ':/a/:/a/*:/b:openat,acce
 check_bad "two access modes" "more than one access= option" ':/a/:/a/*:/b:access=ro,openat,access=rw:*:*:'
 check_bad "access without syscalls" "line 1: options name no syscall" ':/a/:/a/*:/b:access=rw:*:*:'
 check_bad "access key spelling" "unknown syscall 'access:rw'" '|/a/|/a/*|/b|openat,access:rw|*|*|'
+check_bad "unknown scope" "line 1: unknown scope 'world'" ':/a/:/a/*:/b:openat,scope=world:*:*:'
+check_bad "scope case" "unknown scope 'HOST'" ':/a/:/a/*:/b:openat,scope=HOST:*:*:'
+check_bad "empty scope" "unknown scope ''" ':/a/:/a/*:/b:openat,scope=:*:*:'
+check_bad "two scopes" "more than one scope= option" ':/a/:/a/*:/b:scope=host,openat,scope=all:*:*:'
+check_bad "scope without syscalls" "line 1: options name no syscall" ':/a/:/a/*:/b:scope=all,access=rw:*:*:'
 printf ':/a/:/a/*:/b:read:*:*:\n\n:/a/:/a/*:/b:bogus:*:*:\n' >/tmp/bad.conf
 dmesg -c >/dev/null
 env PATH_REMAPPER_CONFIG=/tmp/bad.conf insmod $KO 2>/dev/null && unload
@@ -416,6 +421,7 @@ RC=$?; expect_rc 0 "insmod for access modes"
 
 run access_ro path-remapper --dump
 expect_out '"access": "ro"' "access defaults to ro"
+expect_out '"scope": "host"' "scope defaults to host"
 
 echo 1 >$LH
 for sc in $RD_SC; do
@@ -463,11 +469,12 @@ $OT --chroot /tmp/croot openat w /unpack/aaaa-cacert/ca-bundle.crt INCHROOT 2>/t
 RC=$?; expect_rc 0 "ro: create inside an empty chroot succeeds"
 grep -q INCHROOT /tmp/croot/unpack/aaaa-cacert/ca-bundle.crt 2>/dev/null &&
 	pass "ro: file written inside the chroot" || fail "ro: file not written inside the chroot"
-# A chroot with its own remapped file reads that one (a Nix sandbox).
+# A chroot isn't the host (scope=host): even with its own remapped file, a
+# read in it gets the file it names.
 mkdir -p /tmp/croot/etc/ssl/certs
 printf 'SANDBOX-BUNDLE\n' >/tmp/croot/etc/ssl/certs/ca-certificates.crt
 $OT --chroot /tmp/croot openat r /unpack/aaaa-cacert/ca-bundle.crt >"$OUT" 2>&1
-expect_out 'SANDBOX-BUNDLE' "ro: read in a chroot gets the chroot's remapped file"
+expect_out 'INCHROOT' "ro: read in a chroot gets the file it names (scope=host)"
 
 path-remapper --reload /tmp/acc-ro2.conf >/dev/null
 run access_ro2 path-remapper --dump
@@ -495,8 +502,58 @@ $OT openat p /watch/target >"$OUT" 2>&1
 expect_out '/watch/real' "rw: O_PATH redirected"
 rm -rf /tmp/croot && mkdir -p /tmp/croot/unpack/aaaa-cacert
 $OT --chroot /tmp/croot openat w /unpack/aaaa-cacert/ca-bundle.crt INCHROOT 2>/tmp/err
-RC=$?; expect_rc 1 "rw: create in an empty chroot fails (the old behaviour)"
-grep -q "No such file or directory" /tmp/err && pass "rw: ENOENT in the chroot" || fail "rw: not ENOENT: $(cat /tmp/err)"
+RC=$?; expect_rc 0 "rw: create in an empty chroot succeeds (scope=host)"
+# scope=all: a chroot is redirected too, as before scopes.
+sed 's/|access=rw:/|access=rw|scope=all:/; s/,access=rw:/,access=rw,scope=all:/' /tmp/acc-rw.conf >/tmp/acc-rw-all.conf
+path-remapper --reload /tmp/acc-rw-all.conf >/dev/null
+run scope_all path-remapper --dump
+expect_out '"scope": "all"' "scope=all reported"
+rm -rf /tmp/croot && mkdir -p /tmp/croot/unpack/aaaa-cacert
+$OT --chroot /tmp/croot openat w /unpack/aaaa-cacert/ca-bundle.crt INCHROOT 2>/tmp/err
+RC=$?; expect_rc 1 "rw,all: create in an empty chroot fails (the old behaviour)"
+grep -q "No such file or directory" /tmp/err && pass "rw,all: ENOENT in the chroot" || fail "rw,all: not ENOENT: $(cat /tmp/err)"
+unload
+
+# --- 11. scopes: which processes a redirect applies to ------------------------
+# scope=host (the default) redirects only processes in the initial mount
+# namespace whose root is the loader's; scope=all redirects every process.
+reset_files
+cat >/tmp/scope.conf <<'EOF2'
+:/watch/:/watch/target:/watch/real:openat:*:*:
+:/watch/:/watch/target2:/watch/real:openat,scope=all:*:*:
+EOF2
+printf 'ORIGINAL2\n' >/watch/target2
+env PATH_REMAPPER_CONFIG=/tmp/scope.conf insmod $KO intercept=1 log_hits=0
+RC=$?; expect_rc 0 "insmod for scopes"
+run scope_mixed path-remapper --dump
+$OT openat r /watch/target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "host: host process is redirected"
+unshare -m $OT openat r /watch/target >"$OUT" 2>&1
+expect_out 'ORIGINAL' "host: unshare -m process is not redirected"
+unshare -m $OT openat r /watch/target2 >"$OUT" 2>&1
+expect_out 'REDIRECTED' "all: unshare -m process is redirected"
+# A Nix-sandbox-like process: new mount and pid namespaces, a private root.
+# (The initramfs root is rootfs, which pivot_root refuses, so it chroots.)
+rm -rf /tmp/sbx && mkdir -p /tmp/sbx/watch /tmp/sbx/bin
+printf 'SANDBOX-ORIGINAL\n' >/tmp/sbx/watch/target
+printf 'SANDBOX-REAL\n' >/tmp/sbx/watch/real
+cp $OT /tmp/sbx/bin/open-test
+unshare -mpf chroot /tmp/sbx /bin/open-test openat r /watch/target >"$OUT" 2>&1
+expect_out 'SANDBOX-ORIGINAL' "host: unshare -mpf + chroot sandbox reads its own named file"
+# Its own /watch, without /watch/real: it reads its target, where scope=all
+# would send it to a file that isn't there.
+unshare -m sh -c "mount -t tmpfs none /watch && printf 'TMPFS\n' >/watch/target && printf 'TMPFS2\n' >/watch/target2 && $OT openat r /watch/target && $OT openat r /watch/target2" >"$OUT" 2>&1
+expect_out 'TMPFS' "host: a new namespace with its own /watch reads its own file"
+expect_out 'No such file' "all: the same namespace is redirected, to a file it lacks"
+$OT --chroot / openat r /watch/target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "host: chroot to the host root is still the host"
+nsenter -m/proc/1/ns/mnt $OT openat r /watch/target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "host: nsenter back into the host namespace is the host"
+dmesg -c >/dev/null
+echo 1 >$LH
+$OT --chroot /tmp/sbx openat r /watch/target >/dev/null 2>&1
+if dmesg | grep -q "match:\|redirect:"; then fail "host: chroot open logged as a match"; else pass "host: chroot open not logged as a match"; fi
+echo 0 >$LH
 unload
 
 [ -e /dev/path-remapper ] && fail "device still present after rmmod" || pass "device removed on rmmod"

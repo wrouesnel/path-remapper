@@ -22,6 +22,11 @@ path (say, an image layer being unpacked) writes the path it named:
 With `openat,access=rw` instead, every `openat` of the bundle, including a create or a write, would
 go to `/etc/ssl/certs/ca-certificates.crt`.
 
+A rule also redirects only processes on the host, unless its options say `scope=all`. A process in
+its own mount namespace (a Nix build sandbox, a container) or in a chroot opens the path it names,
+so a Nix build that archives `nss-cacert`'s store path gets that path's bundle, not the host's (see
+[Scopes](#scopes)).
+
 The current configuration can be checked using the user-land `path-remapper` command to check if a supplied path
 would match:
 
@@ -82,7 +87,8 @@ busybox `sh`, however, runs applets like `insmod` without `exec`, so there you'd
 - `prefix`, `filepath glob`, `remapped path` and `options` must not be empty. `prefix` and
   `remapped path` must be absolute. An empty exe/cmdline glob matches any process.
 - `options` lists the syscalls the rule applies to, separated by `,` or `|` (e.g. `openat,read`),
-  and may hold one `access=<mode>` among them (see [Access modes](#access-modes)). At least one
+  and may hold one `access=<mode>` and one `scope=<scope>` among them (see
+  [Access modes](#access-modes) and [Scopes](#scopes)). At least one
   syscall is required. Each name must be a native syscall of the kernel the module was built for, spelled exactly as in
   `__NR_<name>`: `read`, `openat`, `execve`. These are rejected: `exec`, `READ`, `sys_read`,
   compat-only names like `waitpid` on x86_64, and empty entries such as `read,,write` or `read,`.
@@ -92,7 +98,7 @@ busybox `sh`, however, runs applets like `insmod` without `exec`, so there you'd
   (`DECLARE_BITMAP(syscalls, NR_syscalls)`, 59 bytes on x86_64), so checking a syscall is a
   single `test_bit()`. Duplicates collapse into one bit.
 - `access=` takes one of the modes below; any other value (`access=wx`, `access=RO`, `access=`),
-  or a second `access=`, makes the line invalid.
+  or a second `access=`, makes the line invalid. The same goes for `scope=`.
 - Each field is limited to 2047 bytes, so each ioctl struct stays below the 16 KiB `_IOC_SIZE` limit.
 - If any line is invalid, the whole file is rejected, and the reason and line number are logged
   to `dmesg`. A failed reload keeps the old rules.
@@ -131,20 +137,48 @@ The modes are listed in one place, `PR_ACCESS_MODES` in `include/path_remapper.h
 classes (`PR_ACCESS_READ`, `PR_ACCESS_WRITE`, `PR_ACCESS_PATH`), so a new mode such as `wo` or
 `create` is one line there (plus a class, if it needs a finer one).
 
+### Scopes
+
+`scope=` decides which processes a rule redirects, by where they live:
+
+| scope  | redirects                                                                  |
+|--------|----------------------------------------------------------------------------|
+| `host` | **default**. Only processes in the host's mount namespace whose root directory is the host's root |
+| `all`  | every process, whatever its namespace or root (the behaviour before scopes existed) |
+
+The host's mount namespace is the initial one, `init_task`'s. The host's root is the root
+directory of the process that loaded the module (`insmod`/`modprobe`, at boot), recorded once at
+load and kept until unload; a reload doesn't change it. A process is on the host when its
+`nsproxy->mnt_ns` is the initial namespace and its `fs->root` is that same mount and dentry. So
+`unshare -m` (even with nothing else changed), a Nix build sandbox (new mount namespace,
+`pivot_root`), a container, and a `chroot` in the host's namespace are all off the host, and their
+opens go to the paths they name, under any access mode. If the loader itself isn't in the initial
+mount namespace, the module logs a warning and no process is on the host, so `host` rules redirect
+nothing.
+
+Beware services that systemd sandboxes (`PrivateTmp=`, `ProtectSystem=`, `RootDirectory=`, ...):
+they run in their own mount namespace, so `host` rules don't redirect them either. A rule that
+must reach them needs `scope=all`.
+
+The logging hooks honour the scope too. The scopes are listed in `PR_SCOPES` in
+`include/path_remapper.h`; they are values, not sets, so a later scope can pin a rule to one other
+mount namespace or chroot.
+
 ### ioctls on `/dev/path-remapper`
 
 | ioctl             | purpose                                                              |
 |-------------------|----------------------------------------------------------------------|
 | `PR_IOC_INFO`     | ABI version, rule count, source file, reload generation, match count |
-| `PR_IOC_GET_RULE` | fetch rule *n*: all six fields, the syscall bitmap (`__u64[16]`) and the access mode (`access`, a `PR_ACCESS_*` set) |
+| `PR_IOC_GET_RULE` | fetch rule *n*: all six fields, the syscall bitmap (`__u64[16]`), the access mode (`access`, a `PR_ACCESS_*` set) and the scope (`scope`, a `PR_SCOPE_*` value) |
 | `PR_IOC_MATCH`    | next rule at index >= `start` whose prefix and path glob match a path; optionally checks the exe/cmdline globs and a syscall number |
 | `PR_IOC_RELOAD`   | re-read the config (needs `CAP_SYS_ADMIN`)                           |
 | `PR_IOC_SYSCALL`  | syscall name -> number or number -> name, using the module's own table |
 
 The tool gets syscall names from the module with `PR_IOC_SYSCALL`, not from its own headers, so
 the names always match the table the rules were parsed with. `PR_IOC_MATCH` doesn't look at access
-modes: it says which rules match a path, not which opens they redirect. The ABI version is 4
-(version 4 added `pr_rule_info.access`, in the field that was `reserved`).
+modes or scopes: it says which rules match a path, not which opens they redirect. The ABI version
+is 5 (version 4 added `pr_rule_info.access`, in the field that was `reserved`; version 5 added
+`pr_rule_info.scope`, and a new `reserved`, so the struct and `PR_IOC_GET_RULE` grew by 8 bytes).
 
 ### Syscall interception
 
@@ -156,7 +190,7 @@ symbol needs to be exported. `kernel/pr_hook.c` recovers, for each candidate sys
 - the calling program's exe path (`current->mm->exe_file`) and command line (`mm->arg_start`).
 
 It then runs the same prefix + path-glob + syscall-bit + exe-glob + cmdline-glob check the
-`PR_IOC_MATCH` ioctl does. There are two independent behaviours, each with a module parameter.
+`PR_IOC_MATCH` ioctl does, then the rule's access mode and [scope](#scopes). There are two independent behaviours, each with a module parameter.
 
 **Logging (`log_hits`, default `Y`).** Kprobes on the VFS entry points that carry a file —
 `vfs_open` (the `open`/`openat` family), `vfs_read` and `vfs_write` — observe accesses. These see
@@ -192,6 +226,10 @@ or fault:
   `any_syscalls` bitmap (the union of every rule's syscalls) gives a one-`test_bit()` bail-out for
   syscalls no rule cares about.
 - The glob matcher never allocates: each CPU owns a preallocated `struct pr_glob_scratch`.
+- The scope check reads only the caller's own `nsproxy` and `fs`, which no other task replaces, and
+  compares `fs->root` with the host's root in an `fs->seq` read section (retrying if a `chroot`
+  races it) instead of taking the lock. It only compares pointers, and the module holds
+  references to the host root, so an equal pointer can't be a recycled mount or dentry.
 - The command line is read with `copy_from_user_nofault()`; if the pages are not resident the
   cmdline is treated as unavailable and rules that constrain it simply don't match.
 
@@ -237,6 +275,7 @@ Example output with the configuration above:
       "syscall_numbers": [0],
       "options_raw": "read",
       "access": "ro",
+      "scope": "host",
       "exe_glob": "*",
       "cmdline_glob": "cat",
       "checks": {
@@ -256,7 +295,7 @@ Example output with the configuration above:
 
 `options` holds the syscall names decoded from the kernel's bitmap, in syscall-number order, and
 `syscall_numbers` holds their numbers. `access` is the rule's access mode (`ro` when the rule
-doesn't say). `options_raw` is the field as written, `access=` included. `null` in `checks` means the check wasn't evaluated because
+doesn't say), and `scope` its scope (`host` when it doesn't say). `options_raw` is the field as written, `access=` included. `null` in `checks` means the check wasn't evaluated because
 no exe, cmdline or syscall was given. `applies` is true when every evaluated check passed. The
 top-level `remapped_path` comes from the first rule that applies. `config.matches` is the running
 count of syscalls the kernel has logged as touching a matching file (see interception, above).

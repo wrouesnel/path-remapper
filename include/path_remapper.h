@@ -23,7 +23,7 @@ typedef uint64_t __u64;
 #define PR_DEVICE_NAME		"path-remapper"
 #define PR_DEFAULT_CONFIG	"/etc/path-remapper"
 #define PR_CONFIG_ENV		"PATH_REMAPPER_CONFIG"
-#define PR_ABI_VERSION		4
+#define PR_ABI_VERSION		5
 
 /*
  * Every string field (including the terminating NUL) fits in this. Rules
@@ -35,7 +35,8 @@ typedef uint64_t __u64;
 /*
  * The <options> field is a ',' or '|' separated list of syscall names of the
  * running kernel's native ABI (e.g. "openat,read"), plus at most one
- * "access=<mode>" (see PR_ACCESS_*). The syscalls are stored as a bitmap
+ * "access=<mode>" (see PR_ACCESS_*) and at most one "scope=<scope>" (see
+ * PR_SCOPE_*). The syscalls are stored as a bitmap
  * indexed by syscall number: bit n of syscalls[] is
  * (syscalls[n / 64] >> (n % 64)) & 1. Only the first pr_info.nr_syscalls
  * bits can be set. Use PR_IOC_SYSCALL to translate numbers and names.
@@ -78,6 +79,29 @@ typedef uint64_t __u64;
 	PR_ACCESS_MODE("ro", PR_ACCESS_RO) \
 	PR_ACCESS_MODE("rw", PR_ACCESS_RW)
 
+/*
+ * Which processes a rule redirects, by where they live: pr_rule_info.scope,
+ * set by the rule's "scope=" option.
+ *
+ *   PR_SCOPE_HOST  "scope=host", the default. Only a process in the host's
+ *                  mount namespace (init_task's) whose root directory is the
+ *                  root of the process that loaded the module. A process in
+ *                  another mount namespace (a Nix build sandbox, a container)
+ *                  or in a chroot sees the files it names.
+ *   PR_SCOPE_ALL   "scope=all": every process, wherever its root is (the
+ *                  behaviour before scopes existed).
+ *
+ * Scopes are values, not sets: a later one could pin a rule to one other
+ * mount namespace or chroot. Like PR_ACCESS_MODES, the list below is the
+ * one place the names live.
+ */
+#define PR_SCOPE_HOST		0
+#define PR_SCOPE_ALL		1
+
+#define PR_SCOPES \
+	PR_SCOPE("host", PR_SCOPE_HOST) \
+	PR_SCOPE("all", PR_SCOPE_ALL)
+
 struct pr_info {
 	__u32 abi_version;		/* out: PR_ABI_VERSION */
 	__u32 nr_rules;			/* out: number of loaded rules */
@@ -92,6 +116,8 @@ struct pr_rule_info {
 	__u32 line;			/* out: line number in the source file */
 	__u32 delimiter;		/* out: delimiter character of the line */
 	__u32 access;			/* out: PR_ACCESS_* the rule redirects */
+	__u32 scope;			/* out: PR_SCOPE_* it redirects in */
+	__u32 reserved;
 	__u64 syscalls[PR_SYSCALL_WORDS];	/* out: syscalls of <options> */
 	char prefix[PR_STR_MAX];
 	char path_glob[PR_STR_MAX];
@@ -121,7 +147,9 @@ struct pr_rule_info {
  *
  * The exe glob, cmdline glob and syscall list are only checked when the
  * corresponding PR_MATCH_HAVE_* flag is set. cmdline is argv joined with
- * single spaces; syscall is a native syscall number.
+ * single spaces; syscall is a native syscall number. A rule's access mode
+ * and scope are not checked: they depend on the open and on the process
+ * making it, and say which of the syscalls that match get redirected.
  */
 struct pr_match {
 	__u32 flags;			/* in */
