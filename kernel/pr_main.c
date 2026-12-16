@@ -117,6 +117,12 @@ static const struct pr_opt_value pr_scopes[] = {
 #undef PR_SCOPE
 };
 
+static const struct pr_opt_value pr_actions[] = {
+#define PR_ACTION(name, action) { name, action },
+	PR_ACTIONS
+#undef PR_ACTION
+};
+
 /*
  * The "<key>=<value>" options <options> may hold, each at most once, besides
  * the syscall names. what names the value in error messages.
@@ -134,7 +140,10 @@ static const struct pr_opt_key {
 	  offsetof(struct pr_rule, access) },
 	{ "scope=", "scope", pr_scopes, ARRAY_SIZE(pr_scopes), PR_SCOPE_HOST,
 	  offsetof(struct pr_rule, scope) },
+	{ "action=", "action", pr_actions, ARRAY_SIZE(pr_actions),
+	  PR_ACTION_REMAP, offsetof(struct pr_rule, action) },
 };
+#define PR_OPT_ACCESS	0	/* index of "access=" in pr_opt_keys[] */
 
 static u32 *pr_opt_field(struct pr_rule *rule, const struct pr_opt_key *k)
 {
@@ -162,8 +171,9 @@ static int pr_parse_opt_value(const struct pr_opt_key *k, const char *s,
 /*
  * Parse <options> of @rule: ',' or '|' separated syscall names, into
  * rule->syscalls, and at most one of each pr_opt_keys[] option ("access=",
- * "scope="), into its field of @rule (the key's default if there is none).
- * At least one syscall is required.
+ * "scope=", "action="), into its field of @rule (the key's default if there
+ * is none; a pass rule's access defaults to every open). At least one
+ * syscall is required.
  */
 static int pr_parse_options(struct pr_rule *rule, unsigned int line)
 {
@@ -222,6 +232,8 @@ static int pr_parse_options(struct pr_rule *rule, unsigned int line)
 		pr_err("line %u: options name no syscall\n", line);
 		return -EINVAL;
 	}
+	if (rule->action == PR_ACTION_PASS && !test_bit(PR_OPT_ACCESS, &have_key))
+		rule->access = PR_ACCESS_ALL;
 	return 0;
 }
 
@@ -265,15 +277,15 @@ static struct pr_rule *pr_parse_line(const char *line, size_t len,
 		       lineno);
 		return ERR_PTR(-EINVAL);
 	}
+	/* The remapped path is checked once the options say the action. */
 	for (i = F_PREFIX; i <= F_OPTIONS; i++) {
-		if (!flen[i]) {
+		if (!flen[i] && i != F_REMAPPED) {
 			pr_err("line %u: empty %s\n", lineno, pr_field_names[i]);
 			return ERR_PTR(-EINVAL);
 		}
 	}
-	if (start[F_PREFIX][0] != '/' || start[F_REMAPPED][0] != '/') {
-		pr_err("line %u: prefix and remapped path must be absolute\n",
-		       lineno);
+	if (start[F_PREFIX][0] != '/') {
+		pr_err("line %u: prefix must be absolute\n", lineno);
 		return ERR_PTR(-EINVAL);
 	}
 
@@ -291,6 +303,19 @@ static struct pr_rule *pr_parse_line(const char *line, size_t len,
 	}
 
 	ret = pr_parse_options(rule, lineno);
+	if (!ret && rule->action == PR_ACTION_PASS && flen[F_REMAPPED]) {
+		pr_err("line %u: an action=pass rule's remapped path must be empty\n",
+		       lineno);
+		ret = -EINVAL;
+	} else if (!ret && rule->action != PR_ACTION_PASS &&
+		   start[F_REMAPPED][0] != '/') {
+		if (flen[F_REMAPPED])
+			pr_err("line %u: remapped path must be absolute\n",
+			       lineno);
+		else
+			pr_err("line %u: empty remapped path\n", lineno);
+		ret = -EINVAL;
+	}
 	if (ret) {
 		kfree(rule);
 		return ERR_PTR(ret);
@@ -348,6 +373,8 @@ static struct pr_config *pr_parse(const char *buf, size_t size)
 				break;
 			}
 			cfg->rules[cfg->nr_rules++] = rule;
+			if (rule->action == PR_ACTION_PASS)
+				cfg->any_pass = true;
 		}
 		p += (nl ? nl + 1 : end) - p;
 	}
@@ -525,6 +552,7 @@ static long pr_ioctl_get_rule(void __user *arg)
 		ri->delimiter = r->delim;
 		ri->access = r->access;
 		ri->scope = r->scope;
+		ri->action = r->action;
 		strscpy(ri->prefix, r->field[F_PREFIX], PR_STR_MAX);
 		strscpy(ri->path_glob, r->field[F_PATH_GLOB], PR_STR_MAX);
 		strscpy(ri->remapped_path, r->field[F_REMAPPED], PR_STR_MAX);

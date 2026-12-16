@@ -297,9 +297,12 @@ static bool pr_scope_ok(const struct pr_rule *r, int *host)
 }
 
 /*
- * Find the first rule that fully matches @path for syscall @nr in the current
- * task's context (prefix, path glob, syscall bit, access mode, the
- * exe/cmdline globs, and scope).
+ * Find the rule that decides @path for syscall @nr in the current task's
+ * context: of the rules that fully match (prefix, path glob, syscall bit,
+ * access mode, the exe/cmdline globs, and scope), any action=pass one, else
+ * the first. A pass rule wins wherever it is in the file, so once a remap
+ * rule has matched, the rest are still searched for a pass rule when the
+ * config has one.
  * Returns the rule and stores its index in *idx, or NULL. Caller must hold
  * rcu_read_lock() and provide scratch @s (also used for the exe/cmdline text).
  */
@@ -309,6 +312,7 @@ static struct pr_rule *pr_find_rule(struct pr_config *cfg, const char *path,
 {
 	struct mm_struct *mm = current->mm;
 	const char *exe = NULL, *cmdline;
+	struct pr_rule *found = NULL;
 	struct file *exe_file;
 	unsigned int i;
 	u32 cls = pr_open_access(nr);
@@ -347,10 +351,18 @@ static struct pr_rule *pr_find_rule(struct pr_config *cfg, const char *path,
 		if (!pr_scope_ok(r, &host))
 			continue;
 
-		*idx = i;
-		return r;
+		if (r->action == PR_ACTION_PASS) {
+			*idx = i;
+			return r;
+		}
+		if (!found) {
+			found = r;
+			*idx = i;
+			if (!cfg->any_pass)
+				break;
+		}
 	}
-	return NULL;
+	return found;
 }
 
 /* Logging hook: observe an access to @fpath and log it if a rule matches. */
@@ -378,7 +390,7 @@ static void pr_examine(const struct path *fpath)
 		goto out;
 
 	r = pr_find_rule(cfg, path, nr, s, &idx);
-	if (!r)
+	if (!r || r->action == PR_ACTION_PASS)
 		goto out;
 
 	pr_account_match();
@@ -422,6 +434,17 @@ static void pr_redirect(struct filename *fn)
 	r = pr_find_rule(cfg, fn->name, nr, s, &idx);
 	if (!r)
 		goto out;
+	if (r->action == PR_ACTION_PASS) {
+		if (READ_ONCE(log_hits)) {
+			sysname = pr_syscall_name(nr);
+			pr_info_ratelimited(
+				"pass: pid=%d comm=%s syscall=%s(%d) %s (rule=%u line=%u)\n",
+				task_pid_nr(current), current->comm,
+				sysname ? sysname : "?", nr, fn->name, idx,
+				r->line);
+		}
+		goto out;
+	}
 
 	remapped = r->field[F_REMAPPED];
 	/* getname_flags() allocates a PATH_MAX buffer for fn->name; a config

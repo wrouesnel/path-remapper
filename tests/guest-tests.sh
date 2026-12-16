@@ -214,6 +214,12 @@ check_bad "scope case" "unknown scope 'HOST'" ':/a/:/a/*:/b:openat,scope=HOST:*:
 check_bad "empty scope" "unknown scope ''" ':/a/:/a/*:/b:openat,scope=:*:*:'
 check_bad "two scopes" "more than one scope= option" ':/a/:/a/*:/b:scope=host,openat,scope=all:*:*:'
 check_bad "scope without syscalls" "line 1: options name no syscall" ':/a/:/a/*:/b:scope=all,access=rw:*:*:'
+check_bad "unknown action" "line 1: unknown action 'skip'" ':/a/:/a/*:/b:openat,action=skip:*:*:'
+check_bad "two actions" "more than one action= option" ':/a/:/a/*::openat,action=pass,action=pass:*:*:'
+check_bad "pass with a remapped path" "line 1: an action=pass rule's remapped path must be empty" ':/a/:/a/*:/b:openat,action=pass:*:*:'
+check_bad "remap without a remapped path" "line 1: empty remapped path" ':/a/:/a/*::openat:*:*:'
+check_bad "explicit remap without a remapped path" "line 1: empty remapped path" ':/a/:/a/*::openat,action=remap:*:*:'
+check_bad "relative prefix" "line 1: prefix must be absolute" ':a/:/a/*:/b:openat:*:*:'
 printf ':/a/:/a/*:/b:read:*:*:\n\n:/a/:/a/*:/b:bogus:*:*:\n' >/tmp/bad.conf
 dmesg -c >/dev/null
 env PATH_REMAPPER_CONFIG=/tmp/bad.conf insmod $KO 2>/dev/null && unload
@@ -554,6 +560,52 @@ echo 1 >$LH
 $OT --chroot /tmp/sbx openat r /watch/target >/dev/null 2>&1
 if dmesg | grep -q "match:\|redirect:"; then fail "host: chroot open logged as a match"; else pass "host: chroot open not logged as a match"; fi
 echo 0 >$LH
+unload
+
+# --- 12. pass rules: processes exempt from every remap rule -------------------
+# action=pass leaves an access on the path it names, whatever remap rule
+# matches, before or after it: the programs that read files as data (an
+# archiver hashing a store path) must see what is really there.
+reset_files
+mkdir -p /tmp/archiver
+cp $OT /tmp/archiver/open-test
+AR=/tmp/archiver/open-test
+cat >/tmp/pass.conf <<'EOF2'
+:/watch/:/watch/target:/watch/real:openat:*:*:
+:/watch/:/watch/**::openat,action=pass:/tmp/archiver/*::
+:/watch/:/watch/target2:/watch/real:openat,access=rw:*:*:
+EOF2
+printf 'ORIGINAL2\n' >/watch/target2
+env PATH_REMAPPER_CONFIG=/tmp/pass.conf insmod $KO intercept=1 log_hits=0
+RC=$?; expect_rc 0 "insmod for pass rules"
+run pass_dump path-remapper --dump
+expect_out '"action": "pass"' "pass: action reported"
+expect_out '"action": "remap"' "remap: action defaults to remap"
+# The pass rule (index 1) defaults to every open; the remap rules to ro / rw.
+expect_out '"access": "rw"' "pass: access defaults to rw"
+$OT openat r /watch/target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "pass: other processes are still redirected"
+$AR openat r /watch/target >"$OUT" 2>&1
+expect_out 'ORIGINAL' "pass: exempt process reads the file it names (remap rule before it)"
+$AR openat r /watch/target2 >"$OUT" 2>&1
+expect_out 'ORIGINAL2' "pass: exempt process reads the file it names (remap rule after it)"
+reset_files
+$AR openat w /watch/target2 "AR-WROTE" 2>/tmp/err
+cat /watch/real >"$OUT"
+expect_out 'REDIRECTED' "pass: exempt write leaves the access=rw remapped file alone"
+dmesg -c >/dev/null
+echo 1 >$LH
+$AR openat r /watch/target >/dev/null 2>&1
+expect_dmesg "pass: pid=" "pass: exemption logged"
+if dmesg | grep -q "redirect:.*open-test"; then fail "pass: exempt open logged as a redirect"; else pass "pass: exempt open not logged as a redirect"; fi
+echo 0 >$LH
+run pass_check path-remapper --exe $AR --syscall openat /watch/target
+expect_out '"passed": true' "pass: check reports passed"
+expect_out '"matched": false' "pass: check reports no remap"
+expect_rc 1 "pass: check exits as unmatched"
+run pass_check_other path-remapper --exe /bin/cat --syscall openat /watch/target
+expect_out '"passed": false' "pass: check for another exe is not passed"
+expect_out '"matched": true' "pass: check for another exe is remapped"
 unload
 
 [ -e /dev/path-remapper ] && fail "device still present after rmmod" || pass "device removed on rmmod"

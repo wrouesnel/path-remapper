@@ -84,11 +84,12 @@ busybox `sh`, however, runs applets like `insmod` without `exec`, so there you'd
 - Every non-blank line is one rule. The first character is the delimiter, and it can differ from
   line to line. The line must have exactly six fields and end with the delimiter. `\r\n` line
   endings are accepted.
-- `prefix`, `filepath glob`, `remapped path` and `options` must not be empty. `prefix` and
-  `remapped path` must be absolute. An empty exe/cmdline glob matches any process.
+- `prefix`, `filepath glob` and `options` must not be empty, and neither may `remapped path`,
+  except in an `action=pass` rule, where it must be empty (see [Actions](#actions)). `prefix`
+  and `remapped path` must be absolute. An empty exe/cmdline glob matches any process.
 - `options` lists the syscalls the rule applies to, separated by `,` or `|` (e.g. `openat,read`),
-  and may hold one `access=<mode>` and one `scope=<scope>` among them (see
-  [Access modes](#access-modes) and [Scopes](#scopes)). At least one
+  and may hold one `access=<mode>`, one `scope=<scope>` and one `action=<action>` among them (see
+  [Access modes](#access-modes), [Scopes](#scopes) and [Actions](#actions)). At least one
   syscall is required. Each name must be a native syscall of the kernel the module was built for, spelled exactly as in
   `__NR_<name>`: `read`, `openat`, `execve`. These are rejected: `exec`, `READ`, `sys_read`,
   compat-only names like `waitpid` on x86_64, and empty entries such as `read,,write` or `read,`.
@@ -98,7 +99,7 @@ busybox `sh`, however, runs applets like `insmod` without `exec`, so there you'd
   (`DECLARE_BITMAP(syscalls, NR_syscalls)`, 59 bytes on x86_64), so checking a syscall is a
   single `test_bit()`. Duplicates collapse into one bit.
 - `access=` takes one of the modes below; any other value (`access=wx`, `access=RO`, `access=`),
-  or a second `access=`, makes the line invalid. The same goes for `scope=`.
+  or a second `access=`, makes the line invalid. The same goes for `scope=` and `action=`.
 - Each field is limited to 2047 bytes, so each ioctl struct stays below the 16 KiB `_IOC_SIZE` limit.
 - If any line is invalid, the whole file is rejected, and the reason and line number are logged
   to `dmesg`. A failed reload keeps the old rules.
@@ -164,21 +165,54 @@ The logging hooks honour the scope too. The scopes are listed in `PR_SCOPES` in
 `include/path_remapper.h`; they are values, not sets, so a later scope can pin a rule to one other
 mount namespace or chroot.
 
+### Actions
+
+`action=` decides what a rule does to the accesses it matches:
+
+| action  | does                                                                       |
+|---------|----------------------------------------------------------------------------|
+| `remap` | **default**. Redirects the access to the rule's remapped path              |
+| `pass`  | Leaves the access on the path it names, whatever any remap rule says       |
+
+A pass rule wins over every remap rule that matches the same access, wherever the two are in
+the file, so a set of pass rules is an exclusion list. Use it for the programs that read files as
+data and must see what is really there: a tool that hashes or archives a directory tree (Nix
+dumping a store path to a NAR, a binary cache client pushing one) would otherwise pack the
+remapped file's contents under the original name.
+
+```
+:/nix/:/nix/**/certifi/cacert.pem:/etc/ssl/certs/ca-certificates.crt:openat:::
+:/nix/:/nix/store/**::openat,action=pass:/nix/store/*/bin/nix::
+```
+
+Here every host process that opens a certifi bundle gets the host's, except Nix itself.
+
+A pass rule matches like any other: prefix, path glob, syscalls, exe and cmdline globs, scope
+and access mode. Its remapped path must be empty, and its access mode defaults to `rw` (every
+open), so it exempts writes from an `access=rw` remap rule too. `access=ro` limits it to reads.
+With `log_hits`, an exempted syscall logs a `pass:` line instead of `redirect:`, and it doesn't
+count as a match. A config without pass rules stops at its first matching rule, as before; one
+with pass rules keeps looking for a pass rule after a remap rule matches.
+
+The actions are listed in `PR_ACTIONS` in `include/path_remapper.h`.
+
 ### ioctls on `/dev/path-remapper`
 
 | ioctl             | purpose                                                              |
 |-------------------|----------------------------------------------------------------------|
 | `PR_IOC_INFO`     | ABI version, rule count, source file, reload generation, match count |
-| `PR_IOC_GET_RULE` | fetch rule *n*: all six fields, the syscall bitmap (`__u64[16]`), the access mode (`access`, a `PR_ACCESS_*` set) and the scope (`scope`, a `PR_SCOPE_*` value) |
+| `PR_IOC_GET_RULE` | fetch rule *n*: all six fields, the syscall bitmap (`__u64[16]`), the access mode (`access`, a `PR_ACCESS_*` set) and the scope (`scope`, a `PR_SCOPE_*` value) and the action (`action`, a `PR_ACTION_*` value) |
 | `PR_IOC_MATCH`    | next rule at index >= `start` whose prefix and path glob match a path; optionally checks the exe/cmdline globs and a syscall number |
 | `PR_IOC_RELOAD`   | re-read the config (needs `CAP_SYS_ADMIN`)                           |
 | `PR_IOC_SYSCALL`  | syscall name -> number or number -> name, using the module's own table |
 
 The tool gets syscall names from the module with `PR_IOC_SYSCALL`, not from its own headers, so
 the names always match the table the rules were parsed with. `PR_IOC_MATCH` doesn't look at access
-modes or scopes: it says which rules match a path, not which opens they redirect. The ABI version
-is 5 (version 4 added `pr_rule_info.access`, in the field that was `reserved`; version 5 added
-`pr_rule_info.scope`, and a new `reserved`, so the struct and `PR_IOC_GET_RULE` grew by 8 bytes).
+modes, scopes or actions: it says which rules match a path, not which opens they redirect. The
+tool's check applies pass rules itself: if a pass rule applies, it reports `"passed": true` and
+no remapped path. The ABI version is 6 (version 4 added `pr_rule_info.access`, in the field
+that was `reserved`; version 5 added `pr_rule_info.scope`, and a new `reserved`, so the struct and
+`PR_IOC_GET_RULE` grew by 8 bytes; version 6 added `pr_rule_info.action`, in that `reserved`).
 
 ### Syscall interception
 

@@ -212,6 +212,18 @@ static const char *scope_name(unsigned int scope)
 	return buf;
 }
 
+/* The "action=" name of a rule's PR_ACTION_* value ("remap", "pass"). */
+static const char *action_name(unsigned int action)
+{
+	static char buf[16];
+
+#define PR_ACTION(name, value) if (action == (value)) return name;
+	PR_ACTIONS
+#undef PR_ACTION
+	snprintf(buf, sizeof(buf), "%u", action);
+	return buf;
+}
+
 static bool rule_has_syscall(const struct pr_rule_info *ri, unsigned int nr)
 {
 	return nr < PR_SYSCALL_BITS && (ri->syscalls[nr / 64] >> (nr % 64)) & 1;
@@ -289,6 +301,8 @@ static void print_rule(int fd, int indent, const struct pr_rule_info *ri,
 	json_kv_str(in, "access", access_name(ri->access), false);
 	/* Which processes it redirects, by mount namespace and root. */
 	json_kv_str(in, "scope", scope_name(ri->scope), false);
+	/* remap, or pass: exempt from every remap rule. */
+	json_kv_str(in, "action", action_name(ri->action), false);
 	json_kv_str(in, "exe_glob", ri->exe_glob, false);
 	json_kv_str(in, "cmdline_glob", ri->cmdline_glob, !checks);
 	if (checks) {
@@ -411,6 +425,7 @@ static int cmd_check(const char *path, const char *exe, const char *cmdline,
 	struct pr_match *next = xcalloc(sizeof(*next));
 	bool any, remapped_found;
 	char *remapped = NULL;
+	bool passed = false;
 	struct pr_info info;
 	int fd = open_device(O_RDONLY);
 
@@ -476,7 +491,9 @@ static int cmd_check(const char *path, const char *exe, const char *cmdline,
 		bool more;
 
 		get_rule(fd, m->index, ri);
-		if (rule_applies(m) && !remapped)
+		if (rule_applies(m) && ri->action == PR_ACTION_PASS)
+			passed = true;
+		else if (rule_applies(m) && !remapped)
 			remapped = strdup(m->remapped_path);
 		memcpy(next, m, sizeof(*next));
 		next->start = m->index + 1;
@@ -489,6 +506,12 @@ static int cmd_check(const char *path, const char *exe, const char *cmdline,
 			puts("  ],");
 		any = more;
 	}
+	/* A pass rule that applies wins over every remap rule. */
+	if (passed) {
+		free(remapped);
+		remapped = NULL;
+	}
+	json_kv_bool(2, "passed", passed, false);
 	json_kv_bool(2, "matched", !!remapped, false);
 	json_key(2, "remapped_path");
 	if (remapped)

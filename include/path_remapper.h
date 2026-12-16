@@ -23,7 +23,7 @@ typedef uint64_t __u64;
 #define PR_DEVICE_NAME		"path-remapper"
 #define PR_DEFAULT_CONFIG	"/etc/path-remapper"
 #define PR_CONFIG_ENV		"PATH_REMAPPER_CONFIG"
-#define PR_ABI_VERSION		5
+#define PR_ABI_VERSION		6
 
 /*
  * Every string field (including the terminating NUL) fits in this. Rules
@@ -35,8 +35,8 @@ typedef uint64_t __u64;
 /*
  * The <options> field is a ',' or '|' separated list of syscall names of the
  * running kernel's native ABI (e.g. "openat,read"), plus at most one
- * "access=<mode>" (see PR_ACCESS_*) and at most one "scope=<scope>" (see
- * PR_SCOPE_*). The syscalls are stored as a bitmap
+ * "access=<mode>" (see PR_ACCESS_*), at most one "scope=<scope>" (see
+ * PR_SCOPE_*) and at most one "action=<action>" (see PR_ACTION_*). The syscalls are stored as a bitmap
  * indexed by syscall number: bit n of syscalls[] is
  * (syscalls[n / 64] >> (n % 64)) & 1. Only the first pr_info.nr_syscalls
  * bits can be set. Use PR_IOC_SYSCALL to translate numbers and names.
@@ -102,6 +102,28 @@ typedef uint64_t __u64;
 	PR_SCOPE("host", PR_SCOPE_HOST) \
 	PR_SCOPE("all", PR_SCOPE_ALL)
 
+/*
+ * What a rule does to the accesses it matches: pr_rule_info.action, set by
+ * the rule's "action=" option.
+ *
+ *   PR_ACTION_REMAP  "action=remap", the default: redirect to the rule's
+ *                    remapped path.
+ *   PR_ACTION_PASS   "action=pass": leave the access on the path it names,
+ *                    whatever any remap rule says. A pass rule wins over
+ *                    every remap rule that matches the same access, before
+ *                    or after it in the file, so a set of pass rules is an
+ *                    exclusion list (e.g. the programs that read files as
+ *                    data and must see what is really there). Its remapped
+ *                    path must be empty, and its access mode defaults to
+ *                    every open ("rw") instead of "ro".
+ */
+#define PR_ACTION_REMAP		0
+#define PR_ACTION_PASS		1
+
+#define PR_ACTIONS \
+	PR_ACTION("remap", PR_ACTION_REMAP) \
+	PR_ACTION("pass", PR_ACTION_PASS)
+
 struct pr_info {
 	__u32 abi_version;		/* out: PR_ABI_VERSION */
 	__u32 nr_rules;			/* out: number of loaded rules */
@@ -117,7 +139,7 @@ struct pr_rule_info {
 	__u32 delimiter;		/* out: delimiter character of the line */
 	__u32 access;			/* out: PR_ACCESS_* the rule redirects */
 	__u32 scope;			/* out: PR_SCOPE_* it redirects in */
-	__u32 reserved;
+	__u32 action;			/* out: PR_ACTION_* */
 	__u64 syscalls[PR_SYSCALL_WORDS];	/* out: syscalls of <options> */
 	char prefix[PR_STR_MAX];
 	char path_glob[PR_STR_MAX];
