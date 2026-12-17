@@ -551,6 +551,7 @@ static long pr_ioctl_info(void __user *arg)
 	info->nr_syscalls = PR_NR_SYSCALLS;
 	info->compat_base = PR_COMPAT_BASE;
 	info->nr_compat_syscalls = PR_NR_COMPAT;
+	info->remapped_max = pr_name_buf_min() - 1;
 	info->nr_matches = atomic64_read(&pr_matches);
 	info->nr_missed = pr_hooks_missed();
 

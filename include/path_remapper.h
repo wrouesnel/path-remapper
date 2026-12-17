@@ -146,6 +146,9 @@ struct pr_info {
 	__u32 compat_base;		/* out: index of compat syscall 0 */
 	__u32 nr_compat_syscalls;	/* out: compat numbers are < this
 					 * (0: no compat ABI) */
+	__u32 remapped_max;		/* out: longest remapped path this
+					 * kernel can substitute, in bytes */
+	__u32 reserved;
 };
 
 struct pr_rule_info {

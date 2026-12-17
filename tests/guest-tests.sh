@@ -659,7 +659,34 @@ else
 	echo "SKIP: compat ABI tests (no $CT)"
 fi
 
-# --- 14. relative and unnormalised pathnames ------------------------------------
+# --- 14. remapped paths fit the kernel's pathname buffer -------------------------
+# The remapped path is written over the syscall's own copy of its pathname,
+# which since 7.0 is under 170 bytes for a short name: a rule whose remapped
+# path is longer than the kernel reports is refused, one that long works.
+printf ':/x/:/x/*:/y:openat:*:*:\n' >/tmp/rmax.conf
+env PATH_REMAPPER_CONFIG=/tmp/rmax.conf insmod $KO
+run rmax path-remapper --dump
+RMAX=$(sed -n 's/.*"remapped_max": \([0-9]*\).*/\1/p' "$OUT")
+unload
+if [ -n "$RMAX" ] && [ "$RMAX" -lt 2047 ]; then
+	pass "remapped_max reported ($RMAX)"
+	mkdir -p /r
+	LONG=/r/$(printf '%*s' $((RMAX - 3)) '' | tr ' ' a)
+	printf 'LONG-REMAP\n' >"$LONG"
+	printf 'R-ORIGINAL\n' >/r/short
+	printf ':/r/:/r/short:%s:openat:*:*:\n' "$LONG" >/tmp/rmax.conf
+	env PATH_REMAPPER_CONFIG=/tmp/rmax.conf insmod $KO intercept=1 log_hits=0
+	RC=$?; expect_rc 0 "a remapped path of remapped_max bytes is accepted"
+	$OT openat r /r/short >"$OUT" 2>&1
+	expect_out 'LONG-REMAP' "a remapped path of remapped_max bytes replaces a short name"
+	unload
+	check_bad "remapped path longer than remapped_max" "longer than $RMAX bytes, the most this kernel can substitute" \
+		":/r/:/r/short:${LONG}b:openat:*:*:"
+else
+	pass "remapped_max ($RMAX) is past any rule field: nothing to refuse"
+fi
+
+# --- 15. relative and unnormalised pathnames ------------------------------------
 # Rules match the absolute path a syscall's pathname names: a relative one
 # against the cwd or the dirfd, "//" and "/./" collapsed, and ".." resolved
 # against the (canonical) directory, but not after a component the program

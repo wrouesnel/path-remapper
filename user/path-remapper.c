@@ -251,7 +251,9 @@ static void print_config(int indent, const struct pr_info *info, bool last)
 		    (unsigned long long)info->nr_missed, false);
 	/* Whether rules also see 32-bit (compat ABI) programs' syscalls. */
 	json_kv_bool(indent + 2, "compat_abi", info->nr_compat_syscalls > 0,
-		     true);
+		     false);
+	/* The longest remapped path a rule may have on this kernel. */
+	json_kv_uint(indent + 2, "remapped_max", info->remapped_max, true);
 	printf("%*s}%s\n", indent, "", last ? "" : ",");
 }
 
