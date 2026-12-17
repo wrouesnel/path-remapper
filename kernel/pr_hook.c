@@ -242,6 +242,10 @@ void pr_scope_init(void)
 	}
 	get_fs_root(fs, &pr_host_root);
 	pr_host_valid = true;
+	/* Loaded from the initramfs, before switch_root moves every process
+	 * to the real root: no process will be on this root afterwards. */
+	if (!strcmp(pr_host_root.mnt->mnt_sb->s_type->name, "rootfs"))
+		pr_warn("loaded with the initial rootfs as root: after a switch_root, scope=host rules redirect nothing\n");
 }
 
 void pr_scope_exit(void)
