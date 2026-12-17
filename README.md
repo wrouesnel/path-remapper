@@ -38,6 +38,31 @@ $ path-remapper /nix/d/cacerts
 
 This will output a JSON formatted expression of the configuration object in the kernel via an ioctl.
 
+## Limitations
+
+path-remapper is a blunt tool. Know what it can't do before relying on it:
+
+- **One configuration for the whole system.** Every loaded rule applies to every process it
+  matches, for every user and every service. There is no per-user, per-service or per-cgroup
+  configuration.
+- **Scopes are all or nothing.** A rule either redirects only processes on the host (`scope=host`,
+  the default) or every process in every mount namespace and chroot alike (`scope=all`). It can't
+  single out one container, build sandbox or chroot. With `host`, nothing in a mount namespace or
+  chroot of its own is redirected. That includes services systemd sandboxes (`PrivateTmp=`,
+  `ProtectSystem=`, ...). See [Scopes](#scopes).
+- **It matches the path string, not the file.** Redirection sees the pathname the program passed,
+  before it is resolved. A relative path, a path relative to a directory fd, or a different path
+  to the same file (through a symlink or a bind mount) doesn't match the rule's absolute prefix
+  and glob. An fd that is already open isn't followed.
+- **Exe and command line globs identify programs, they don't authenticate them.** Any binary at a
+  path that matches an exe glob counts as that program, so an `action=pass` rule exempts whatever
+  runs from there. Neither remapping nor exemption is a security boundary.
+- **Native syscalls only.** Compat syscalls, from a 32-bit program on a 64-bit kernel, are never
+  matched.
+- **It hooks kernel internals.** Interception uses kprobes on `getname_flags()` and the VFS entry
+  points, and rewrites the kernel's copy of the pathname in place. These are not stable
+  interfaces, so a new kernel can change or break the behaviour. Test each kernel you ship it on
+  (see [Syscall interception](#syscall-interception)).
 
 ## Implementation
 
