@@ -46,9 +46,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/unistd.h>
-#ifdef __NR_openat2
 #include <linux/openat2.h>
-#endif
 
 #include <asm/ptrace.h>
 #include <asm/syscall.h>
@@ -119,25 +117,54 @@ static const char *read_cmdline(struct mm_struct *mm, char *buf, size_t bufsz)
 
 /*
  * Common entry checks for both hooks. Returns this CPU's scratch and the
- * current syscall number in *nr, or NULL if the context is not interesting
- * (interrupt, kernel thread, not in a syscall, or in a compat syscall).
+ * current syscall's index in *nr (see pr_syscalls_table.h), or NULL if the
+ * context is not interesting (interrupt, kernel thread, not in a syscall,
+ * or in a syscall of an ABI the tables don't cover, such as x32).
  * Runs with preemption disabled, so the per-CPU scratch pointer is stable.
  *
- * Rules name native syscalls, so a compat (32-bit) syscall, whose number and
- * argument layout are another ABI's, is never matched.
+ * A compat (32-bit) syscall's number is its own ABI's: it is matched at its
+ * compat index. syscall_get_arguments() reads a compat syscall's arguments
+ * from that ABI's registers, so pr_open_access() works on it unchanged.
  */
 static struct pr_scratch *pr_enter(int *nr)
 {
+	int n;
+
 	if (in_interrupt())
 		return NULL;
 	if (!current->mm || (current->flags & PF_KTHREAD))
 		return NULL;
-	if (in_compat_syscall())
+	n = syscall_get_nr(current, task_pt_regs(current));
+	if (n < 0)
 		return NULL;
-	*nr = syscall_get_nr(current, task_pt_regs(current));
-	if (*nr < 0 || *nr >= PR_NR_SYSCALLS)
+	if (in_compat_syscall()) {
+#if PR_HAVE_COMPAT
+#ifdef CONFIG_X86
+		if (!in_ia32_syscall())
+			return NULL;
+#endif
+		if (n >= PR_NR_COMPAT)
+			return NULL;
+		n += PR_COMPAT_BASE;
+#else
 		return NULL;
+#endif
+	} else if (n >= PR_NR_SYSCALLS) {
+		return NULL;
+	}
+	*nr = n;
 	return pr_scratch[smp_processor_id()];
+}
+
+/* For log lines: the ABI tag and the ABI's own number of index @nr. */
+static const char *pr_abi_tag(int nr)
+{
+	return pr_syscall_is_compat(nr) ? "compat:" : "";
+}
+
+static int pr_syscall_nr(int nr)
+{
+	return pr_syscall_is_compat(nr) ? nr - PR_COMPAT_BASE : nr;
 }
 
 /* pr_open_access() of a syscall outside the open family. */
@@ -173,33 +200,20 @@ static u32 pr_open_class(u64 flags)
 static u32 pr_open_access(int nr)
 {
 	unsigned long args[6];
+	u32 kind = pr_sysdesc(nr)->open;
 
-	switch (nr) {
-#ifdef __NR_open
-	case __NR_open:		/* open(path, flags, mode) */
-#endif
-	case __NR_openat:	/* openat(dfd, path, flags, mode) */
-#ifdef __NR_openat2
-	case __NR_openat2:	/* openat2(dfd, path, how, size) */
-#endif
-		break;
-#ifdef __NR_creat
-	case __NR_creat:	/* creat(path, mode): O_CREAT|O_WRONLY|O_TRUNC */
-		return PR_ACCESS_WRITE;
-#endif
-	default:
+	if (kind == PR_OPEN_NONE)
 		return PR_NOT_AN_OPEN;
-	}
+	if (kind == PR_OPEN_CREAT)	/* O_CREAT|O_WRONLY|O_TRUNC */
+		return PR_ACCESS_WRITE;
 
 	syscall_get_arguments(current, task_pt_regs(current), args);
-#ifdef __NR_open
-	if (nr == __NR_open)
+	if (kind == PR_OPEN_OPEN)
 		return pr_open_class((unsigned int)args[1]);
-#endif
-#ifdef __NR_openat2
-	if (nr == __NR_openat2) {
+	if (kind == PR_OPEN_OPENAT2) {
 		u64 flags;
 
+		/* struct open_how is the same in every ABI (__u64 fields). */
 		if (args[3] < offsetofend(struct open_how, flags) ||
 		    copy_from_user_nofault(&flags,
 				(const void __user *)(args[2] +
@@ -208,7 +222,6 @@ static u32 pr_open_access(int nr)
 			return PR_ACCESS_UNKNOWN;
 		return pr_open_class(flags);
 	}
-#endif
 	/* open()'s and openat()'s flags are an int: drop what's above it. */
 	return pr_open_class((unsigned int)args[2]);
 }
@@ -431,9 +444,10 @@ static void pr_examine(const struct path *fpath)
 	if (READ_ONCE(log_hits)) {
 		sysname = pr_syscall_name(nr);
 		pr_info_ratelimited(
-			"match: pid=%d comm=%s syscall=%s(%d) path=%s rule=%u (line=%u) -> %s\n",
+			"match: pid=%d comm=%s syscall=%s%s(%d) path=%s rule=%u (line=%u) -> %s\n",
 			task_pid_nr(current), current->comm,
-			sysname ? sysname : "?", nr, path, idx, r->line,
+			pr_abi_tag(nr), sysname ? sysname : "?",
+			pr_syscall_nr(nr), path, idx, r->line,
 			r->field[F_REMAPPED]);
 	}
 out:
@@ -495,9 +509,10 @@ static void pr_redirect(struct filename *fn)
 		if (READ_ONCE(log_hits)) {
 			sysname = pr_syscall_name(nr);
 			pr_info_ratelimited(
-				"pass: pid=%d comm=%s syscall=%s(%d) %s (rule=%u line=%u)\n",
+				"pass: pid=%d comm=%s syscall=%s%s(%d) %s (rule=%u line=%u)\n",
 				task_pid_nr(current), current->comm,
-				sysname ? sysname : "?", nr, fn->name, idx,
+				pr_abi_tag(nr), sysname ? sysname : "?",
+				pr_syscall_nr(nr), fn->name, idx,
 				r->line);
 		}
 		goto out;
@@ -517,9 +532,10 @@ static void pr_redirect(struct filename *fn)
 	if (READ_ONCE(log_hits)) {
 		sysname = pr_syscall_name(nr);
 		pr_info_ratelimited(
-			"redirect: pid=%d comm=%s syscall=%s(%d) %s -> %s (rule=%u line=%u)\n",
+			"redirect: pid=%d comm=%s syscall=%s%s(%d) %s -> %s (rule=%u line=%u)\n",
 			task_pid_nr(current), current->comm,
-			sysname ? sysname : "?", nr, fn->name, remapped, idx,
+			pr_abi_tag(nr), sysname ? sysname : "?",
+			pr_syscall_nr(nr), fn->name, remapped, idx,
 			r->line);
 	}
 	strcpy((char *)fn->name, remapped);	/* log message read fn->name first */

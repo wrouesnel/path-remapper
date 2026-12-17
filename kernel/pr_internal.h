@@ -29,7 +29,7 @@ struct pr_rule {
 	u32 access;					/* PR_ACCESS_* it redirects */
 	u32 scope;					/* PR_SCOPE_* it applies in */
 	u32 action;					/* PR_ACTION_* */
-	DECLARE_BITMAP(syscalls, PR_NR_SYSCALLS);	/* syscalls of <options> */
+	DECLARE_BITMAP(syscalls, PR_NR_ALL_SYSCALLS);	/* syscalls of <options> */
 	char *field[PR_NR_FIELDS];			/* point into data[] */
 	char data[];
 };
@@ -39,7 +39,7 @@ struct pr_config {
 	char *source;
 	/* Union of every rule's syscalls, for a quick "is any rule interested
 	 * in this syscall?" test in the interception hot path. */
-	DECLARE_BITMAP(any_syscalls, PR_NR_SYSCALLS);
+	DECLARE_BITMAP(any_syscalls, PR_NR_ALL_SYSCALLS);
 	bool any_pass;		/* some rule is action=pass */
 	struct pr_rule **rules;
 };

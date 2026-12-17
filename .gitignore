@@ -9,3 +9,4 @@ modules.order
 .module-common.o
 user/path-remapper
 kernel/pr_syscalls.h
+kernel/pr_syscalls_compat.h

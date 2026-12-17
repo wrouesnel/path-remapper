@@ -33,15 +33,23 @@ typedef uint64_t __u64;
 #define PR_STR_MAX		2048
 
 /*
- * The <options> field is a ',' or '|' separated list of syscall names of the
- * running kernel's native ABI (e.g. "openat,read"), plus at most one
- * "access=<mode>" (see PR_ACCESS_*), at most one "scope=<scope>" (see
- * PR_SCOPE_*) and at most one "action=<action>" (see PR_ACTION_*). The syscalls are stored as a bitmap
- * indexed by syscall number: bit n of syscalls[] is
- * (syscalls[n / 64] >> (n % 64)) & 1. Only the first pr_info.nr_syscalls
- * bits can be set. Use PR_IOC_SYSCALL to translate numbers and names.
+ * The <options> field is a ',' or '|' separated list of syscall names (e.g.
+ * "openat,read"), plus at most one "access=<mode>" (see PR_ACCESS_*), at
+ * most one "scope=<scope>" (see PR_SCOPE_*) and at most one
+ * "action=<action>" (see PR_ACTION_*).
+ *
+ * Syscalls are numbered in one index space covering both ABIs a process may
+ * call the kernel with: the native ABI's syscall n is index n (n <
+ * pr_info.nr_syscalls), and the 32-bit compat ABI's (ia32 on x86_64,
+ * AArch32 on arm64), where the kernel has it, syscall n is index
+ * pr_info.compat_base + n (n < pr_info.nr_compat_syscalls). A name in
+ * <options> is that syscall in every ABI that has one of that name, so
+ * "openat" covers 32-bit programs' openat too, and a name only the compat
+ * ABI has ("stat64") is valid. The syscalls are stored as a bitmap indexed
+ * by index: bit n of syscalls[] is (syscalls[n / 64] >> (n % 64)) & 1. Use
+ * PR_IOC_SYSCALL to translate indices and names.
  */
-#define PR_SYSCALL_BITS		1024
+#define PR_SYSCALL_BITS		2048
 #define PR_SYSCALL_WORDS	(PR_SYSCALL_BITS / 64)
 #define PR_SYSCALL_NAME_MAX	64
 
@@ -135,6 +143,9 @@ struct pr_info {
 	 * because more were in getname_flags() at once than it can track:
 	 * their paths were not redirected (nor exempted). */
 	__u64 nr_missed;
+	__u32 compat_base;		/* out: index of compat syscall 0 */
+	__u32 nr_compat_syscalls;	/* out: compat numbers are < this
+					 * (0: no compat ABI) */
 };
 
 struct pr_rule_info {
@@ -173,7 +184,7 @@ struct pr_rule_info {
  *
  * The exe glob, cmdline glob and syscall list are only checked when the
  * corresponding PR_MATCH_HAVE_* flag is set. cmdline is argv joined with
- * single spaces; syscall is a native syscall number. A rule's access mode
+ * single spaces; syscall is a syscall index (either ABI). A rule's access mode
  * and scope are not checked: they depend on the open and on the process
  * making it, and say which of the syscalls that match get redirected.
  */
@@ -195,14 +206,19 @@ struct pr_reload {
 	char path[PR_STR_MAX];
 };
 
+/* pr_syscall.abi */
+#define PR_ABI_NATIVE		0
+#define PR_ABI_COMPAT		1	/* the 32-bit compat ABI */
+
 /*
- * PR_IOC_SYSCALL translates between syscall names and numbers using the
- * module's table. If name[0] is set, nr is filled in from name; otherwise
- * name is filled in from nr. Fails with ENOENT for unknown names/numbers.
+ * PR_IOC_SYSCALL translates between syscall names and indices using the
+ * module's tables. If name[0] is set, nr is filled in with the index of the
+ * syscall of that name in ABI abi (in); otherwise name and abi (out) are
+ * filled in from the index nr. Fails with ENOENT for unknown names/indices.
  */
 struct pr_syscall {
 	__u32 nr;
-	__u32 reserved;
+	__u32 abi;			/* PR_ABI_* */
 	char name[PR_SYSCALL_NAME_MAX];
 };
 

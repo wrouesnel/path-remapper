@@ -16,6 +16,28 @@ filechk_syscalls = \
 $(obj)/pr_syscalls.h: FORCE
 	$(call filechk,syscalls)
 
-$(obj)/pr_syscalls.o: $(obj)/pr_syscalls.h
 targets += pr_syscalls.h
 clean-files += pr_syscalls.h
+
+# pr_syscalls_compat.h lists the 32-bit compat ABI's syscalls (ia32 on x86,
+# AArch32 on arm64), one PR_COMPAT_SYSCALL(name, nr) per line, sorted by
+# name, then PR_NR_COMPAT_TABLE, one past the highest number. They are taken
+# from the kernel's generated __NR_ia32_* (x86) or __NR_compat32_* (arm64,
+# 6.11+) macros; a kernel with neither gets an empty table.
+filechk_compat_syscalls = \
+	printf '\#include <asm/unistd.h>\n\#if __has_include(<asm/unistd_compat_32.h>)\n\#include <asm/unistd_compat_32.h>\n\#endif\n' | \
+	$(CPP) $(KBUILD_CPPFLAGS) $(LINUXINCLUDE) -dM -x c - | \
+	LC_ALL=C awk '/^\#define __NR_(ia32|compat32)_[a-z0-9_]+ [0-9]+$$/ { \
+		name = $$2; sub(/^__NR_(ia32|compat32)_/, "", name); \
+		if (name == "syscalls") next; \
+		print "PR_COMPAT_SYSCALL(" name ", " $$3 ")" | "LC_ALL=C sort -u"; \
+		if ($$3 + 1 > max) max = $$3 + 1 } \
+		END { close("LC_ALL=C sort -u"); print "\#define PR_NR_COMPAT_TABLE " max + 0 }'
+
+$(obj)/pr_syscalls_compat.h: FORCE
+	$(call filechk,compat_syscalls)
+
+# Every object sees the generated tables (through pr_syscalls_table.h).
+$(addprefix $(obj)/,$(path_remapper-y)): $(obj)/pr_syscalls.h $(obj)/pr_syscalls_compat.h
+targets += pr_syscalls_compat.h
+clean-files += pr_syscalls_compat.h

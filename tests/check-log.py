@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Validate the serial console log of a QEMU test run (see run-qemu.sh).
 
-usage: check-log.py CONSOLE_LOG UNISTD_64_H
+usage: check-log.py CONSOLE_LOG UNISTD_64_H [UNISTD_32_H]
+
+UNISTD_32_H, the 32-bit compat ABI's numbers, cross-checks rules' compat
+syscalls too.
 """
 import json
 import re
@@ -14,6 +17,11 @@ failures = []
 syscalls = {m[0]: int(m[1]) for m in
             re.findall(r"^#define __NR_(\w+) (\d+)$", open(sys.argv[2]).read(), re.M)}
 syscalls.pop("syscalls", None)  # __NR_syscalls is the table size, not a syscall
+compat = {}
+if len(sys.argv) > 3:
+    compat = {m[0]: int(m[1]) for m in
+              re.findall(r"^#define __NR_(\w+) (\d+)$", open(sys.argv[3]).read(), re.M)}
+    compat.pop("syscalls", None)
 
 if "=== GUEST DONE" not in log:
     failures.append("guest did not finish (no '=== GUEST DONE' marker)")
@@ -37,11 +45,23 @@ for name, doc in blocks.items():
         if want != nrs or nrs != sorted(set(nrs)):
             failures.append(f"{name}: syscalls {names} reported as {nrs}, kernel has {want}")
         nsys += len(nrs)
+        cnames, cnrs = rule["compat_options"], rule["compat_syscall_numbers"]
+        if compat:
+            want = [compat.get(n) for n in cnames]
+            if want != cnrs or cnrs != sorted(set(cnrs)):
+                failures.append(f"{name}: compat syscalls {cnames} reported as {cnrs}, kernel has {want}")
+            # A name is the syscall in every ABI that has it.
+            for n in names:
+                if n in compat and n not in cnames:
+                    failures.append(f"{name}: {n} is in the compat ABI too but not among the rule's compat syscalls")
+            nsys += len(cnrs)
         if rule.get("access") not in ("ro", "rw"):
             failures.append(f"{name}: rule access {rule.get('access')!r} is not a known mode")
         if rule.get("scope") not in ("host", "all"):
             failures.append(f"{name}: rule scope {rule.get('scope')!r} is not a known scope")
-    if doc.get("syscall") and syscalls.get(doc["syscall"]["name"]) != doc["syscall"]["nr"]:
+    sc = doc.get("syscall")
+    table = compat if sc and sc["abi"] == "compat" else syscalls
+    if sc and table and table.get(sc["name"]) != sc["nr"]:
         failures.append(f"{name}: --syscall {doc['syscall']} disagrees with the kernel")
 print(f"host: cross-checked {nsys} syscall numbers against {sys.argv[2]}")
 
@@ -56,7 +76,7 @@ expect("readme", lambda d: d["matched"] and d["remapped_path"] == "/etc/ssl/cert
        and d["process"] is None and d["matches"][0]["checks"]["exe"] is None
        and d["matches"][0]["options"] == ["read"] and d["matches"][0]["syscall_numbers"] == [0]
        and d["matches"][0]["checks"]["syscall"] is None, "README example result")
-expect("readme_sys_bad", lambda d: not d["matched"] and d["syscall"] == {"name": "write", "nr": 1}
+expect("readme_sys_bad", lambda d: not d["matched"] and d["syscall"] == {"name": "write", "abi": "native", "nr": 1}
        and d["matches"][0]["checks"]["syscall"] is False, "syscall check")
 expect("env_syscall", lambda d: [m["checks"]["syscall"] for m in d["matches"]] == [False, True]
        and d["remapped_path"] == "/srv/opt", "syscall filtering")

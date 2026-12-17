@@ -20,10 +20,19 @@ open-test:
 	@mkdir -p build
 	$(CC) -O2 -Wall -Wextra -Werror -static -o build/open-test tests/open-test.c
 
+# A 32-bit (ia32) open-test, freestanding so it needs no 32-bit libc, for
+# the compat ABI tests on x86-64.
+compat-open-test:
+	@mkdir -p build
+	$(CC) -m32 -static -nostdlib -ffreestanding -fno-pic -no-pie \
+		-fno-stack-protector -fno-asynchronous-unwind-tables -O2 \
+		-Wall -Wextra -Werror -o build/compat-open-test tests/compat-open-test.c
+
 check: all
 	@mkdir -p build
 	$(MAKE) glob-test
 	$(MAKE) open-test
+	$(MAKE) compat-open-test
 	tests/run-qemu.sh
 
 clean:
@@ -31,4 +40,4 @@ clean:
 	$(MAKE) -C user clean
 	rm -rf build
 
-.PHONY: all module user glob-test open-test check clean
+.PHONY: all module user glob-test open-test compat-open-test check clean

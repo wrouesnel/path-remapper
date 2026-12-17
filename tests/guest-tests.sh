@@ -159,7 +159,7 @@ expect_out '"remapped_path": "/srv/opt"' "single * does not cross '/'"
 run env_syscall path-remapper --syscall openat /opt/jdk/bin/java
 expect_rc 0 "--syscall selects rules listing that syscall"
 expect_out '"remapped_path": "/srv/opt"' "rule without openat skipped"
-expect_out '"syscall": { "name": "openat", "nr": 257 }' "syscall number resolved by the kernel"
+expect_out '"syscall": { "name": "openat", "abi": "native", "nr": 257 }' "syscall number resolved by the kernel"
 
 run env_class path-remapper --exe /x --cmdline y /home/alice/.config/app7.conf
 expect_rc 0 "character class and empty process globs"
@@ -206,7 +206,7 @@ check_bad "not a syscall name" "unknown syscall 'exec'" ':/a/:/a/*:/b:exec:*:*:'
 check_bad "syscall prefix" "unknown syscall 'rea'" ':/a/:/a/*:/b:rea:*:*:'
 check_bad "case sensitive" "unknown syscall 'READ'" ':/a/:/a/*:/b:READ:*:*:'
 check_bad "sys_ prefix" "unknown syscall 'sys_read'" ':/a/:/a/*:/b:sys_read:*:*:'
-check_bad "compat-only syscall" "unknown syscall 'waitpid'" ':/a/:/a/*:/b:waitpid:*:*:'
+check_bad "compat ABI prefix" "unknown syscall 'ia32_open'" ':/a/:/a/*:/b:ia32_open:*:*:'
 check_bad "empty name" "empty syscall name" ':/a/:/a/*:/b:read,,write:*:*:'
 check_bad "trailing separator" "empty syscall name" ':/a/:/a/*:/b:read,:*:*:'
 check_bad "space in list" "unknown syscall ' write'" ':/a/:/a/*:/b:read, write:*:*:'
@@ -616,6 +616,48 @@ run pass_check_other path-remapper --exe /bin/cat --syscall openat /watch/target
 expect_out '"passed": false' "pass: check for another exe is not passed"
 expect_out '"matched": true' "pass: check for another exe is remapped"
 unload
+
+# --- 13. 32-bit (compat ABI) programs -----------------------------------------
+# A rule's syscall names cover the compat ABI's syscalls of the same name, so
+# a 32-bit program's opens are redirected like a 64-bit one's.
+CT=/bin/compat-open-test
+if [ -x $CT ]; then
+	reset_files
+	cat >/tmp/compat.conf <<'EOF2'
+:/watch/:/watch/target:/watch/real:open,openat:*:*:
+:/c/:/c/*:/watch/real:waitpid,stat64:*:*:
+EOF2
+	env PATH_REMAPPER_CONFIG=/tmp/compat.conf insmod $KO intercept=1 log_hits=1
+	RC=$?; expect_rc 0 "insmod for compat rules"
+	run compat_dump path-remapper --dump
+	expect_out '"compat_abi": true' "compat: kernel has the compat ABI"
+	expect_out '"compat_options": ["open", "openat"]' "compat: open,openat cover the compat ABI's"
+	expect_out '"compat_options": ["waitpid", "stat64"]' "compat: compat-only names accepted"
+	expect_out '"options": [],' "compat: compat-only names add no native syscall"
+	dmesg -c >/dev/null
+	$CT open /watch/target >"$OUT" 2>&1
+	expect_out 'REDIRECTED' "compat: 32-bit open redirected"
+	$CT openat /watch/target >"$OUT" 2>&1
+	expect_out 'REDIRECTED' "compat: 32-bit openat redirected"
+	expect_dmesg "syscall=compat:openat(295)" "compat: redirect logged with the compat ABI's number"
+	$OT openat r /watch/target >"$OUT" 2>&1
+	expect_out 'REDIRECTED' "compat: 64-bit openat still redirected"
+	run compat_check path-remapper --syscall openat --compat /watch/target
+	expect_rc 0 "compat: check of a compat syscall matches"
+	expect_out '"abi": "compat", "nr": 295' "compat: check reports the compat number"
+	run compat_check_native_only path-remapper --syscall stat64 /watch/target
+	expect_rc 2 "compat: stat64 is not a native syscall"
+	echo 0 >$LH
+	unload
+	# Without a compat name in the rule, 32-bit opens are left alone.
+	printf ':/watch/:/watch/target:/watch/real:read:*:*:\n' >/tmp/compat2.conf
+	env PATH_REMAPPER_CONFIG=/tmp/compat2.conf insmod $KO intercept=1 log_hits=0
+	$CT openat /watch/target >"$OUT" 2>&1
+	expect_out 'ORIGINAL' "compat: a 32-bit open no rule names is not redirected"
+	unload
+else
+	echo "SKIP: compat ABI tests (no $CT)"
+fi
 
 [ -e /dev/path-remapper ] && fail "device still present after rmmod" || pass "device removed on rmmod"
 

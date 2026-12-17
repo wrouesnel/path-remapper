@@ -3,7 +3,7 @@
  * path-remapper: query the path-remapper kernel module.
  *
  *   path-remapper [--exe EXE] [--cmdline CMDLINE] [--pid PID]
- *                 [--syscall NAME] PATH
+ *                 [--syscall NAME [--compat]] PATH
  *       Print, as JSON, the rules in the kernel that would apply to PATH.
  *       Exit status is 0 if at least one rule fully matches, 1 if none does.
  *   path-remapper --dump
@@ -27,6 +27,9 @@
 #define DEVICE "/dev/" PR_DEVICE_NAME
 
 static const char *progname = "path-remapper";
+
+/* From PR_IOC_INFO: syscall indices from here on are the compat ABI's. */
+static unsigned int compat_base = PR_SYSCALL_BITS;
 
 static void die(const char *fmt, const char *arg)
 {
@@ -138,6 +141,7 @@ static void get_info(int fd, struct pr_info *info)
 		errno = 0;
 		die("%s", "kernel module ABI version mismatch");
 	}
+	compat_base = info->compat_base;
 }
 
 static void get_rule(int fd, unsigned int index, struct pr_rule_info *ri)
@@ -171,12 +175,14 @@ static const char *syscall_name(int fd, unsigned int nr)
 	return cache[nr];
 }
 
-/* Number of the syscall called @name, or -1 if the kernel has none. */
-static int syscall_nr(int fd, const char *name)
+/* Index of the syscall called @name in ABI @abi (PR_ABI_*), or -1 if the
+ * kernel has none. */
+static int syscall_nr(int fd, const char *name, unsigned int abi)
 {
 	struct pr_syscall sc;
 
 	memset(&sc, 0, sizeof(sc));
+	sc.abi = abi;
 	if (strlen(name) >= sizeof(sc.name))
 		return -1;
 	strcpy(sc.name, name);
@@ -241,7 +247,10 @@ static void print_config(int indent, const struct pr_info *info, bool last)
 		    (unsigned long long)info->nr_matches, false);
 	/* Path-taking syscalls the redirect missed under load (should be 0). */
 	json_kv_u64(indent + 2, "missed",
-		    (unsigned long long)info->nr_missed, true);
+		    (unsigned long long)info->nr_missed, false);
+	/* Whether rules also see 32-bit (compat ABI) programs' syscalls. */
+	json_kv_bool(indent + 2, "compat_abi", info->nr_compat_syscalls > 0,
+		     true);
 	printf("%*s}%s\n", indent, "", last ? "" : ",");
 }
 
@@ -259,6 +268,30 @@ static bool rule_applies(const struct pr_match *m)
 	return (m->result & need) == need;
 }
 
+/* A JSON array of the rule's syscalls of one ABI, by name or by number. */
+static void print_syscalls(int fd, int indent, const char *key,
+			   const struct pr_rule_info *ri, bool compat,
+			   bool numbers)
+{
+	unsigned int i, from = compat ? compat_base : 0;
+	unsigned int to = compat ? PR_SYSCALL_BITS : compat_base;
+	bool first = true;
+
+	json_key(indent, key);
+	putchar('[');
+	for (i = from; i < to; i++) {
+		if (!rule_has_syscall(ri, i))
+			continue;
+		printf("%s", first ? "" : ", ");
+		if (numbers)
+			printf("%u", i - from);
+		else
+			json_str(syscall_name(fd, i));
+		first = false;
+	}
+	puts("],");
+}
+
 /*
  * Print one rule object. @checks is NULL for --dump; otherwise it holds the
  * PR_RES_* result and which process checks were evaluated.
@@ -267,8 +300,6 @@ static void print_rule(int fd, int indent, const struct pr_rule_info *ri,
 		       const struct pr_match *checks, bool last)
 {
 	char delim[2] = { (char)ri->delimiter, 0 };
-	bool first = true;
-	unsigned int i;
 	int in = indent + 2;
 
 	printf("%*s{\n", indent, "");
@@ -278,27 +309,13 @@ static void print_rule(int fd, int indent, const struct pr_rule_info *ri,
 	json_kv_str(in, "prefix", ri->prefix, false);
 	json_kv_str(in, "path_glob", ri->path_glob, false);
 	json_kv_str(in, "remapped_path", ri->remapped_path, false);
-	/* The syscalls, in syscall number order, as parsed by the kernel. */
-	json_key(in, "options");
-	putchar('[');
-	for (i = 0; i < PR_SYSCALL_BITS; i++) {
-		if (!rule_has_syscall(ri, i))
-			continue;
-		printf("%s", first ? "" : ", ");
-		json_str(syscall_name(fd, i));
-		first = false;
-	}
-	puts("],");
-	json_key(in, "syscall_numbers");
-	putchar('[');
-	first = true;
-	for (i = 0; i < PR_SYSCALL_BITS; i++) {
-		if (!rule_has_syscall(ri, i))
-			continue;
-		printf("%s%u", first ? "" : ", ", i);
-		first = false;
-	}
-	puts("],");
+	/* The syscalls, in syscall number order, as parsed by the kernel:
+	 * the native ABI's, then the 32-bit compat ABI's, by their own
+	 * ABI's numbers. */
+	print_syscalls(fd, in, "options", ri, false, false);
+	print_syscalls(fd, in, "syscall_numbers", ri, false, true);
+	print_syscalls(fd, in, "compat_options", ri, true, false);
+	print_syscalls(fd, in, "compat_syscall_numbers", ri, true, true);
 	json_kv_str(in, "options_raw", ri->options_str, false);
 	/* Which opens of the open family the rule redirects. */
 	json_kv_str(in, "access", access_name(ri->access), false);
@@ -421,7 +438,7 @@ static bool next_match(int fd, struct pr_match *m)
 }
 
 static int cmd_check(const char *path, const char *exe, const char *cmdline,
-		     const char *pid, const char *syscall)
+		     const char *pid, const char *syscall, bool compat)
 {
 	struct pr_rule_info *ri = xcalloc(sizeof(*ri));
 	struct pr_match *m = xcalloc(sizeof(*m));
@@ -448,11 +465,13 @@ static int cmd_check(const char *path, const char *exe, const char *cmdline,
 
 	get_info(fd, &info);
 	if (syscall) {
-		int nr = syscall_nr(fd, syscall);
+		int nr = syscall_nr(fd, syscall,
+				    compat ? PR_ABI_COMPAT : PR_ABI_NATIVE);
 
 		if (nr < 0) {
 			errno = 0;
-			die("unknown syscall '%s'", syscall);
+			die(compat ? "unknown compat syscall '%s'" :
+				     "unknown syscall '%s'", syscall);
 		}
 		m->syscall = nr;
 		m->flags |= PR_MATCH_HAVE_SYSCALL;
@@ -461,9 +480,12 @@ static int cmd_check(const char *path, const char *exe, const char *cmdline,
 	json_kv_str(2, "path", path, false);
 	json_key(2, "syscall");
 	if (syscall) {
+		/* nr is the syscall's number in its own ABI. */
 		printf("{ \"name\": ");
 		json_str(syscall);
-		printf(", \"nr\": %u },\n", m->syscall);
+		printf(", \"abi\": \"%s\", \"nr\": %u },\n",
+		       compat ? "compat" : "native",
+		       compat ? m->syscall - compat_base : m->syscall);
 	} else {
 		puts("null,");
 	}
@@ -536,7 +558,7 @@ static void usage(FILE *f)
 {
 	fprintf(f,
 		"usage: %s [--exe EXE] [--cmdline CMDLINE] [--pid PID]\n"
-		"                     [--syscall NAME] PATH\n"
+		"                     [--syscall NAME [--compat]] PATH\n"
 		"       %s --dump\n"
 		"       %s --reload [FILE]\n"
 		"\n"
@@ -548,6 +570,7 @@ static void usage(FILE *f)
 		"  --cmdline CMD     also check each rule's cmdline glob against CMD\n"
 		"  --pid PID         take EXE and CMD from /proc/PID\n"
 		"  --syscall NAME    also check that NAME is in each rule's options\n"
+		"  --compat          NAME is a syscall of the 32-bit compat ABI\n"
 		"  --dump            print every rule loaded in the kernel\n"
 		"  --reload [FILE]   make the kernel re-read FILE (default: $"
 		PR_CONFIG_ENV ",\n"
@@ -562,21 +585,23 @@ int main(int argc, char **argv)
 		{ "cmdline", required_argument, NULL, 'c' },
 		{ "pid", required_argument, NULL, 'p' },
 		{ "syscall", required_argument, NULL, 's' },
+		{ "compat", no_argument, NULL, 'C' },
 		{ "dump", no_argument, NULL, 'd' },
 		{ "reload", no_argument, NULL, 'r' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
 	const char *exe = NULL, *cmdline = NULL, *pid = NULL, *syscall = NULL;
-	bool dump = false, reload = false;
+	bool dump = false, reload = false, compat = false;
 	int c;
 
-	while ((c = getopt_long(argc, argv, "e:c:p:s:drh", longopts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "e:c:p:s:Cdrh", longopts, NULL)) != -1) {
 		switch (c) {
 		case 'e': exe = optarg; break;
 		case 'c': cmdline = optarg; break;
 		case 'p': pid = optarg; break;
 		case 's': syscall = optarg; break;
+		case 'C': compat = true; break;
 		case 'd': dump = true; break;
 		case 'r': reload = true; break;
 		case 'h': usage(stdout); return 0;
@@ -603,5 +628,9 @@ int main(int argc, char **argv)
 		usage(stderr);
 		return 2;
 	}
-	return cmd_check(argv[optind], exe, cmdline, pid, syscall);
+	if (compat && !syscall) {
+		usage(stderr);
+		return 2;
+	}
+	return cmd_check(argv[optind], exe, cmdline, pid, syscall, compat);
 }

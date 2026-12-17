@@ -43,6 +43,8 @@ for applet in $("$BUSYBOX" --list); do
 done
 cp "$TOOL" "$BUILD/initramfs/bin/path-remapper"
 cp "$OPENTEST" "$BUILD/initramfs/bin/open-test"
+# The 32-bit open-test, for the compat ABI tests (x86-64 only, optional).
+[ -f "$BUILD/compat-open-test" ] && cp "$BUILD/compat-open-test" "$BUILD/initramfs/bin/compat-open-test"
 cp "$KO" "$BUILD/initramfs/path_remapper.ko"
 cp "$ROOT/tests/init" "$BUILD/initramfs/init"
 cp "$ROOT/tests/guest-tests.sh" "$BUILD/initramfs/guest-tests.sh"
@@ -63,4 +65,5 @@ timeout ${QEMU_TIMEOUT:-900} qemu-system-x86_64 \
 
 sed -n '/=== path-remapper guest tests/,$p' "$BUILD/console.log" | grep -v '^=== JSON\|^ \|^{\|^}\|^\]' || true
 echo "full console log: $BUILD/console.log"
-python3 "$ROOT/tests/check-log.py" "$BUILD/console.log" "$UNISTD"
+UNISTD32=$KDIR/arch/x86/include/generated/uapi/asm/unistd_32.h
+python3 "$ROOT/tests/check-log.py" "$BUILD/console.log" "$UNISTD" $([ -f "$UNISTD32" ] && echo "$UNISTD32")

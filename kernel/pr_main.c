@@ -16,8 +16,9 @@
  *
  * where <d> is the delimiter, i.e. the first character of the line, and
  * <options> lists the syscalls the rule applies to ("openat,read"). Syscall
- * names are validated against the kernel's native syscall table and stored
- * as a bitmap indexed by syscall number. An "access=<mode>" option among
+ * names are validated against the kernel's syscall tables, native and 32-bit
+ * compat, and stored as a bitmap indexed by syscall number (see
+ * pr_syscalls_table.h): a name is that syscall in every ABI that has it. An "access=<mode>" option among
  * them says which opens the rule redirects: "ro" (the default) only opens
  * that read, "rw" every open. A "scope=<scope>" option says which processes
  * it redirects: "host" (the default) only those in the host's mount
@@ -214,14 +215,20 @@ static int pr_parse_options(struct pr_rule *rule, unsigned int line)
 			if (nr)
 				return nr;
 		} else {
+			/* A name is that syscall in every ABI that has it. */
+			int cnr = pr_compat_syscall_lookup(s, len);
+
 			nr = pr_syscall_lookup(s, len);
-			if (nr < 0) {
+			if (nr < 0 && cnr < 0) {
 				pr_err("line %u: unknown syscall '%.*s'\n", line,
 				       (int)min_t(size_t, len, PR_SYSCALL_NAME_MAX),
 				       s);
 				return -EINVAL;
 			}
-			__set_bit(nr, rule->syscalls);
+			if (nr >= 0)
+				__set_bit(nr, rule->syscalls);
+			if (cnr >= 0)
+				__set_bit(cnr, rule->syscalls);
 			have_syscall = true;
 		}
 		s += len;
@@ -394,7 +401,7 @@ static struct pr_config *pr_parse(const char *buf, size_t size)
 	/* Aggregate every rule's syscalls for the interception fast path. */
 	for (lineno = 0; lineno < cfg->nr_rules; lineno++)
 		bitmap_or(cfg->any_syscalls, cfg->any_syscalls,
-			  cfg->rules[lineno]->syscalls, PR_NR_SYSCALLS);
+			  cfg->rules[lineno]->syscalls, PR_NR_ALL_SYSCALLS);
 	return cfg;
 }
 
@@ -542,6 +549,8 @@ static long pr_ioctl_info(void __user *arg)
 
 	info->abi_version = PR_ABI_VERSION;
 	info->nr_syscalls = PR_NR_SYSCALLS;
+	info->compat_base = PR_COMPAT_BASE;
+	info->nr_compat_syscalls = PR_NR_COMPAT;
 	info->nr_matches = atomic64_read(&pr_matches);
 	info->nr_missed = pr_hooks_missed();
 
@@ -583,7 +592,7 @@ static long pr_ioctl_get_rule(void __user *arg)
 		r = cfg->rules[index];
 		ri->index = index;
 		ri->line = r->line;
-		bitmap_to_arr64(ri->syscalls, r->syscalls, PR_NR_SYSCALLS);
+		bitmap_to_arr64(ri->syscalls, r->syscalls, PR_NR_ALL_SYSCALLS);
 		ri->delimiter = r->delim;
 		ri->access = r->access;
 		ri->scope = r->scope;
@@ -664,7 +673,7 @@ static long pr_ioctl_match(void __user *arg)
 				res |= PR_RES_EXE;
 		}
 		if ((m->flags & PR_MATCH_HAVE_SYSCALL) &&
-		    m->syscall < PR_NR_SYSCALLS &&
+		    m->syscall < PR_NR_ALL_SYSCALLS &&
 		    test_bit(m->syscall, r->syscalls))
 			res |= PR_RES_SYSCALL;
 		if (m->flags & PR_MATCH_HAVE_CMDLINE) {
@@ -704,7 +713,12 @@ static long pr_ioctl_syscall(void __user *arg)
 	sc.name[PR_SYSCALL_NAME_MAX - 1] = '\0';
 
 	if (sc.name[0]) {
-		nr = pr_syscall_lookup(sc.name, strlen(sc.name));
+		if (sc.abi == PR_ABI_COMPAT)
+			nr = pr_compat_syscall_lookup(sc.name, strlen(sc.name));
+		else if (sc.abi == PR_ABI_NATIVE)
+			nr = pr_syscall_lookup(sc.name, strlen(sc.name));
+		else
+			return -EINVAL;
 		if (nr < 0)
 			return nr;
 		sc.nr = nr;
@@ -713,6 +727,8 @@ static long pr_ioctl_syscall(void __user *arg)
 		if (!name)
 			return -ENOENT;
 		strscpy(sc.name, name, sizeof(sc.name));
+		sc.abi = pr_syscall_is_compat(sc.nr) ? PR_ABI_COMPAT :
+						     PR_ABI_NATIVE;
 	}
 
 	return copy_to_user(arg, &sc, sizeof(sc)) ? -EFAULT : 0;
@@ -811,6 +827,7 @@ static int __init pr_init(void)
 		}
 	}
 
+	pr_syscalls_init();
 	cfg = pr_load_file(path);
 	if (IS_ERR(cfg)) {
 		ret = PTR_ERR(cfg);
