@@ -261,6 +261,18 @@ void pr_scope_exit(void)
  * them. pr_host_root holds references, so an equal pointer is that very mount
  * and dentry, never a reused one.
  */
+/*
+ * fs->seq is a seqlock_t on current kernels and a seqcount_spinlock_t on
+ * older ones (6.8): read it as whichever it is. The casts keep the branch
+ * not taken well typed; _Generic picks the one matching the field.
+ */
+#define pr_fs_seq_begin(fs) _Generic((fs)->seq,				\
+	seqlock_t: read_seqbegin((seqlock_t *)(void *)&(fs)->seq),		\
+	default: read_seqcount_begin((seqcount_spinlock_t *)(void *)&(fs)->seq))
+#define pr_fs_seq_retry(fs, seq) _Generic((fs)->seq,			\
+	seqlock_t: read_seqretry((seqlock_t *)(void *)&(fs)->seq, seq),	\
+	default: read_seqcount_retry((seqcount_spinlock_t *)(void *)&(fs)->seq, seq))
+
 static bool pr_current_is_host(void)
 {
 	struct nsproxy *ns = current->nsproxy;
@@ -272,9 +284,9 @@ static bool pr_current_is_host(void)
 	    ns->mnt_ns != init_task.nsproxy->mnt_ns)
 		return false;
 	do {
-		seq = read_seqbegin(&fs->seq);
+		seq = pr_fs_seq_begin(fs);
 		same = path_equal(&fs->root, &pr_host_root);
-	} while (read_seqretry(&fs->seq, seq));
+	} while (pr_fs_seq_retry(fs, seq));
 	return same;
 }
 
