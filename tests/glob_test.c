@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Host-side unit tests for the kernel glob matcher (kernel/pr_glob.c). */
 #include <stdio.h>
+#include <string.h>
 #include "../kernel/pr_glob.h"
 
 static int failures;
@@ -16,8 +17,31 @@ static void check(const char *pat, const char *str, int pathname, int want)
 	}
 }
 
+/*
+ * The longest glob a rule may hold (2047 bytes, PR_STR_MAX - 1) must compile,
+ * '**' '/' runs included; only a pattern of more tokens than the scratch
+ * holds is too long.
+ */
+static void check_longest(void)
+{
+	static char pat[PR_GLOB_MAX_TOKENS + 2];
+	size_t i;
+
+	memset(pat, 'a', 2047);
+	pat[2047] = '\0';
+	check(pat, pat, 1, 1);
+	for (i = 0; i + 3 <= 2047; i += 3)
+		memcpy(pat + i, "**/", 3);
+	pat[i] = '\0';
+	check(pat, "/", 1, 1);
+	memset(pat, 'a', PR_GLOB_MAX_TOKENS + 1);
+	pat[PR_GLOB_MAX_TOKENS + 1] = '\0';
+	check(pat, pat, 1, -7 /* -E2BIG */);
+}
+
 int main(void)
 {
+	check_longest();
 	/* README example */
 	check("/nix/**/cacerts", "/nix/d/cacerts", 1, 1);
 	check("/nix/**/cacerts", "/nix/cacerts", 1, 1);

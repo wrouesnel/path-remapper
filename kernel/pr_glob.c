@@ -74,8 +74,10 @@ static ssize_t compile(const char *p, struct pr_tok *toks)
 	while (p[i]) {
 		struct pr_tok *t;
 
-		/* The '**' + '/' case below emits up to three tokens at once. */
-		if (n + 3 > PR_GLOB_MAX_TOKENS)
+		/* Every case takes a token per byte at most (the '**' + '/'
+		 * case below takes 3 tokens for 3 or more bytes), so a pattern
+		 * of PR_GLOB_MAX_TOKENS - 1 bytes always fits. */
+		if (n + 1 > PR_GLOB_MAX_TOKENS)
 			return -E2BIG;
 		t = &toks[n++];
 		memset(t, 0, sizeof(*t));
@@ -94,6 +96,8 @@ static ssize_t compile(const char *p, struct pr_tok *toks)
 				i++;
 			if (p[i] == '/') {
 				/* TOK_DIRS, TOK_DSTAR, TOK_LIT('/'): 3 tokens, 3+ bytes */
+				if (n + 2 > PR_GLOB_MAX_TOKENS)
+					return -E2BIG;
 				t->type = TOK_DIRS;
 				memset(&toks[n], 0, 2 * sizeof(*toks));
 				toks[n++].type = TOK_DSTAR;
