@@ -52,6 +52,7 @@
 #include <asm/syscall.h>
 
 #include "pr_internal.h"
+#include "pr_path.h"
 
 #define PR_CMDLINE_MAX	PR_STR_MAX
 
@@ -78,6 +79,7 @@ MODULE_PARM_DESC(intercept,
 struct pr_scratch {
 	struct pr_glob_scratch glob;
 	char path[PATH_MAX];
+	char full[PATH_MAX];		/* a pathname as the absolute path it names */
 	char exe[PATH_MAX];
 	char cmdline[PR_CMDLINE_MAX];
 };
@@ -454,6 +456,109 @@ out:
 	rcu_read_unlock();
 }
 
+/* current's cwd. Called under rcu_read_lock(): no reference is taken, and
+ * the dentry and mount stay valid until the read side ends. */
+static void pr_current_pwd(struct path *pwd)
+{
+	struct fs_struct *fs = current->fs;
+	unsigned int seq;
+
+	do {
+		seq = pr_fs_seq_begin(fs);
+		*pwd = fs->pwd;
+	} while (pr_fs_seq_retry(fs, seq));
+}
+
+/*
+ * The relative pathname @name of the current syscall, index @nr, as the
+ * absolute path it names, in @buf (PATH_MAX), or NULL if that isn't known.
+ *
+ * @uptr is the user pointer getname_flags() copied @name from: the syscall
+ * argument it equals is the pathname, and pr_sysdesc() says whether that
+ * argument is resolved against the cwd or a dirfd argument. The directory
+ * goes through d_path(), relative to current's root as an absolute path
+ * would be, and @name is appended and normalised (pr_path_normalize()):
+ * a ".." after a component @name itself names, a trailing '/' or a name
+ * through a directory that's been deleted leaves the path unknown.
+ *
+ * Called under rcu_read_lock(), in atomic context: the dirfd's file is
+ * taken with fget_raw() and put with fput(), which never sleeps.
+ */
+static const char *pr_resolve(const char *name, unsigned long uptr, int nr,
+			      char *buf)
+{
+	const struct pr_sysdesc *d = pr_sysdesc(nr);
+	unsigned long args[6];
+	struct file *file = NULL;
+	const char *ret = NULL;
+	struct path base;
+	size_t blen, nlen;
+	unsigned int i;
+	u8 how = 0;
+	char *p;
+
+	if (!*name || !uptr)
+		return NULL;
+	syscall_get_arguments(current, task_pt_regs(current), args);
+	for (i = 0; i < ARRAY_SIZE(d->path); i++) {
+		if (!d->path[i] || args[i] != uptr)
+			continue;
+		/* The same string as two pathnames resolved differently. */
+		if (how && how != d->path[i])
+			return NULL;
+		how = d->path[i];
+	}
+	if (!how)
+		return NULL;
+
+	if (how >= PR_PATH_AT(0) &&
+	    (int)args[how - PR_PATH_AT(0)] != AT_FDCWD) {
+		file = fget_raw((int)args[how - PR_PATH_AT(0)]);
+		if (!file)
+			return NULL;
+		base = file->f_path;
+	} else {
+		pr_current_pwd(&base);
+	}
+	/* Not a directory (openat() then fails with ENOTDIR), or gone. */
+	if (!base.dentry || !d_is_dir(base.dentry) || d_unlinked(base.dentry))
+		goto out;
+	p = d_path(&base, buf, PATH_MAX);
+	if (IS_ERR(p))
+		goto out;
+	blen = strlen(p);
+	memmove(buf, p, blen + 1);
+	nlen = strlen(name);
+	if (blen + 1 + nlen >= PATH_MAX)
+		goto out;
+	if (blen > 1)
+		buf[blen] = '/';
+	memcpy(buf + (blen > 1 ? blen + 1 : 1), name, nlen + 1);
+	if (!pr_path_normalize(buf, blen))
+		ret = buf;
+out:
+	if (file)
+		fput(file);
+	return ret;
+}
+
+/*
+ * The pathname @name of the current syscall (index @nr), as rules match
+ * it: the absolute path it names. An absolute name is normalised only if it
+ * needs to be ("//", "/./", ".."), and used as given if it can't be; a
+ * relative one is resolved by pr_resolve(). NULL if it isn't known.
+ */
+static const char *pr_match_path(const char *name, unsigned long uptr,
+				 int nr, char *buf)
+{
+	if (name[0] != '/')
+		return pr_resolve(name, uptr, nr, buf);
+	if (pr_path_unclean(name) && strscpy(buf, name, PATH_MAX) > 0 &&
+	    !pr_path_normalize(buf, 0))
+		return buf;
+	return name;
+}
+
 /*
  * Bytes available at fn->name, the terminating NUL included, for the in-place
  * overwrite. getname_flags() copies a name that fits into the embedded
@@ -479,15 +584,17 @@ static size_t pr_name_capacity(const struct filename *fn)
 
 /*
  * Redirection hook: @fn holds the pathname of a path-taking syscall, freshly
- * copied from userspace into a kernel buffer, before it is resolved. If a
- * rule matches, overwrite that buffer with the remapped path.
+ * copied from userspace (from @uptr) into a kernel buffer, before it is
+ * resolved. Rules match the absolute path it names (pr_match_path()). If a
+ * rule matches, overwrite that buffer with the remapped path, which is
+ * absolute, so a dirfd the syscall was given no longer matters.
  */
-static void pr_redirect(struct filename *fn)
+static void pr_redirect(struct filename *fn, unsigned long uptr)
 {
 	struct pr_scratch *s;
 	struct pr_config *cfg;
 	struct pr_rule *r;
-	const char *remapped, *sysname;
+	const char *remapped, *sysname, *path, *as;
 	unsigned int idx;
 	int nr;
 
@@ -502,17 +609,23 @@ static void pr_redirect(struct filename *fn)
 	if (!cfg || !cfg->nr_rules || !test_bit(nr, cfg->any_syscalls))
 		goto out;
 
-	r = pr_find_rule(cfg, fn->name, nr, s, &idx);
+	path = pr_match_path(fn->name, uptr, nr, s->full);
+	if (!path)
+		goto out;
+	r = pr_find_rule(cfg, path, nr, s, &idx);
 	if (!r)
 		goto out;
+	/* For log lines: the name as given, and what it names if not that. */
+	as = path == fn->name ? "" : path;
 	if (r->action == PR_ACTION_PASS) {
 		if (READ_ONCE(log_hits)) {
 			sysname = pr_syscall_name(nr);
 			pr_info_ratelimited(
-				"pass: pid=%d comm=%s syscall=%s%s(%d) %s (rule=%u line=%u)\n",
+				"pass: pid=%d comm=%s syscall=%s%s(%d) %s%s%s (rule=%u line=%u)\n",
 				task_pid_nr(current), current->comm,
 				pr_abi_tag(nr), sysname ? sysname : "?",
-				pr_syscall_nr(nr), fn->name, idx,
+				pr_syscall_nr(nr), fn->name, *as ? " = " : "",
+				as, idx,
 				r->line);
 		}
 		goto out;
@@ -532,13 +645,15 @@ static void pr_redirect(struct filename *fn)
 	if (READ_ONCE(log_hits)) {
 		sysname = pr_syscall_name(nr);
 		pr_info_ratelimited(
-			"redirect: pid=%d comm=%s syscall=%s%s(%d) %s -> %s (rule=%u line=%u)\n",
+			"redirect: pid=%d comm=%s syscall=%s%s(%d) %s%s%s -> %s (rule=%u line=%u)\n",
 			task_pid_nr(current), current->comm,
 			pr_abi_tag(nr), sysname ? sysname : "?",
-			pr_syscall_nr(nr), fn->name, remapped, idx,
+			pr_syscall_nr(nr), fn->name, *as ? " = " : "", as,
+			remapped, idx,
 			r->line);
 	}
-	strcpy((char *)fn->name, remapped);	/* log message read fn->name first */
+	strcpy((char *)fn->name, remapped);	/* log message read fn->name first,
+						 * and path is done with */
 	pr_account_match();
 out:
 	rcu_read_unlock();
@@ -573,20 +688,38 @@ static struct kprobe pr_kprobes[] = {
 	{ .symbol_name = "vfs_write", .pre_handler = pr_kp_rw },
 };
 
-/* struct filename *getname_flags(const char __user *filename, int flags) */
+/*
+ * struct filename *getname_flags(const char __user *filename, int flags)
+ *
+ * The entry handler keeps @filename, the user pointer, for the return
+ * handler: it says which syscall argument the name is (pr_resolve()). struct
+ * filename only had it (uptr) until 7.0. In a compiler's clone of the
+ * function (getname_flags.part.0) the first argument may be another; then
+ * it matches no syscall argument and relative names are just not resolved.
+ */
+static int pr_entry_getname(struct kretprobe_instance *ri,
+			    struct pt_regs *regs)
+{
+	*(unsigned long *)ri->data = regs_get_kernel_argument(regs, 0);
+	return 0;
+}
+NOKPROBE_SYMBOL(pr_entry_getname);
+
 static int pr_ret_getname(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct filename *fn = (struct filename *)regs_return_value(regs);
 
 	if (!IS_ERR_OR_NULL(fn) && fn->name)
-		pr_redirect(fn);
+		pr_redirect(fn, *(unsigned long *)ri->data);
 	return 0;
 }
 NOKPROBE_SYMBOL(pr_ret_getname);
 
 static struct kretprobe pr_getname_kretprobe = {
 	.kp.symbol_name	= "getname_flags",
+	.entry_handler	= pr_entry_getname,
 	.handler	= pr_ret_getname,
+	.data_size	= sizeof(unsigned long),
 };
 
 /* Calls in flight the getname kretprobe tracks, at least and per CPU. */

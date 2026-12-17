@@ -659,6 +659,72 @@ else
 	echo "SKIP: compat ABI tests (no $CT)"
 fi
 
+# --- 14. relative and unnormalised pathnames ------------------------------------
+# Rules match the absolute path a syscall's pathname names: a relative one
+# against the cwd or the dirfd, "//" and "/./" collapsed, and ".." resolved
+# against the (canonical) directory, but not after a component the program
+# named, which may be a symlink.
+reset_files
+mkdir -p /watch/sub
+rm -f /lnk && ln -s /watch /lnk
+cat >/tmp/rel.conf <<'EOF2'
+:/watch/:/watch/target:/watch/real:open,openat,openat2:*:*:
+:/watch/:/watch/target:/watch/real:openat,scope=all:*:*:
+EOF2
+env PATH_REMAPPER_CONFIG=/tmp/rel.conf insmod $KO intercept=1 log_hits=1
+RC=$?; expect_rc 0 "insmod for relative paths"
+dmesg -c >/dev/null
+for sc in $RD_SC; do
+	$OT --cwd /watch $sc r target >"$OUT" 2>&1
+	expect_out 'REDIRECTED' "relative: $sc of a name in the cwd"
+done
+expect_dmesg "target = /watch/target -> /watch/real" "relative: redirect logs what the name names"
+$OT --cwd / openat r watch/target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "relative: a name a directory down"
+$OT --dirfd /watch openat r target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "relative: openat against a dirfd"
+$OT --dirfd /watch openat2 r target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "relative: openat2 against a dirfd"
+$OT --cwd / --dirfd /watch openat r target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "relative: the dirfd, not the cwd"
+$OT --cwd /watch --dirfd / openat r target >"$OUT" 2>&1
+expect_out 'open: No such file' "relative: a dirfd elsewhere names another file"
+$OT --cwd /watch/sub openat r ../target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "relative: .. against the canonical cwd"
+$OT --cwd /lnk openat r target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "relative: a cwd reached through a symlink"
+$OT --cwd /watch openat r sub/../target >"$OUT" 2>&1
+expect_out 'ORIGINAL' "relative: .. after a named component isn't resolved"
+$OT --cwd /watch openat r ./target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "relative: ./ prefix"
+$OT openat r /watch//target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "absolute: // collapsed"
+$OT openat r /watch/./target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "absolute: /./ dropped"
+$OT openat r /watch/sub/../target >"$OUT" 2>&1
+expect_out 'ORIGINAL' "absolute: .. after a named component isn't resolved"
+$OT openat r /../watch/target >"$OUT" 2>&1
+expect_out 'REDIRECTED' "absolute: .. at the root"
+# A chroot names paths from its own root (scope=all reaches it).
+mkdir -p /tmp/croot/watch /tmp/croot/bin
+printf 'C-ORIGINAL\n' >/tmp/croot/watch/target
+printf 'C-REDIRECTED\n' >/tmp/croot/watch/real
+$OT --chroot /tmp/croot --cwd /watch openat r target >"$OUT" 2>&1
+expect_out 'C-REDIRECTED' "relative: in a chroot, from the chroot's root"
+if [ -x $CT ]; then
+	$CT -C /watch openat target >"$OUT" 2>&1
+	expect_out 'REDIRECTED' "relative: 32-bit openat of a name in the cwd"
+	$CT -d /watch openat target >"$OUT" 2>&1
+	expect_out 'REDIRECTED' "relative: 32-bit openat against a dirfd"
+fi
+run rel_check sh -c 'cd /watch/sub && path-remapper ../target'
+expect_rc 0 "relative: check matches what a relative path names"
+expect_out '"matched_as": "/watch/target"' "relative: check reports the absolute path"
+run rel_check_bad sh -c 'cd /watch && path-remapper sub/../target'
+expect_rc 2 "relative: check refuses a path it can't tell"
+echo 0 >$LH
+unload
+
 [ -e /dev/path-remapper ] && fail "device still present after rmmod" || pass "device removed on rmmod"
 
 if dmesg | grep -qE "BUG|WARNING|Oops|KASAN"; then

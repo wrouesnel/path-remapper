@@ -3,7 +3,7 @@
  * open-test: open a file with a given syscall and flags, the way the access
  * mode tests need, and report what was opened.
  *
- *   open-test [--chroot DIR] SYSCALL MODE PATH [DATA]
+ *   open-test [--chroot DIR] [--cwd DIR] [--dirfd DIR] SYSCALL MODE PATH [DATA]
  *
  * SYSCALL is open, openat, openat2 or creat (raw syscalls, so libc can't
  * substitute one for another). MODE is
@@ -15,7 +15,9 @@
  *   p    O_PATH: print the path the descriptor refers to
  *
  * With --chroot it first chroots into DIR (and chdirs to /), like a layer
- * unpacker or a build sandbox. Exits 0 on success; on failure prints the
+ * unpacker or a build sandbox. --cwd then chdirs to DIR, and --dirfd opens
+ * DIR and passes it to openat/openat2 as the dirfd (AT_FDCWD otherwise),
+ * for relative PATHs. Exits 0 on success; on failure prints the
  * error ("open: No such file or directory") and exits 1.
  */
 #define _GNU_SOURCE
@@ -28,6 +30,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+static int dirfd_arg = AT_FDCWD;
+
 static int do_open(const char *sc, const char *path, int flags)
 {
 	if (!strcmp(sc, "open")) {
@@ -39,13 +43,13 @@ static int do_open(const char *sc, const char *path, int flags)
 #endif
 	}
 	if (!strcmp(sc, "openat"))
-		return syscall(SYS_openat, AT_FDCWD, path, flags, 0644);
+		return syscall(SYS_openat, dirfd_arg, path, flags, 0644);
 	if (!strcmp(sc, "openat2")) {
 		struct open_how how = { .flags = (unsigned int)flags };
 
 		if (flags & O_CREAT)
 			how.mode = 0644;
-		return syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+		return syscall(SYS_openat2, dirfd_arg, path, &how, sizeof(how));
 	}
 	if (!strcmp(sc, "creat")) {
 #ifdef SYS_creat
@@ -74,8 +78,25 @@ int main(int argc, char **argv)
 		argc -= 2;
 		argv += 2;
 	}
+	if (argc > 2 && !strcmp(argv[1], "--cwd")) {
+		if (chdir(argv[2])) {
+			perror("chdir");
+			return 1;
+		}
+		argc -= 2;
+		argv += 2;
+	}
+	if (argc > 2 && !strcmp(argv[1], "--dirfd")) {
+		dirfd_arg = open(argv[2], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (dirfd_arg < 0) {
+			perror("open dirfd");
+			return 1;
+		}
+		argc -= 2;
+		argv += 2;
+	}
 	if (argc < 4 || argc > 5) {
-		fprintf(stderr, "usage: open-test [--chroot DIR] open|openat|openat2|creat r|w|a|p PATH [DATA]\n");
+		fprintf(stderr, "usage: open-test [--chroot DIR] [--cwd DIR] [--dirfd DIR] open|openat|openat2|creat r|w|a|p PATH [DATA]\n");
 		return 2;
 	}
 	sc = argv[1];

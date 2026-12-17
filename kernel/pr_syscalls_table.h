@@ -57,8 +57,17 @@ enum pr_open_kind {
 	PR_OPEN_CREAT,		/* creat(path, mode) */
 };
 
+/*
+ * pr_sysdesc.path[i], for argument i: how a relative pathname there is
+ * resolved. 0 (the default) is "not a pathname, or not known to be one":
+ * a relative name there is never matched.
+ */
+#define PR_PATH_CWD		1		/* against the cwd */
+#define PR_PATH_AT(n)		(2 + (n))	/* against dirfd argument n */
+
 struct pr_sysdesc {
 	u8 open;		/* enum pr_open_kind */
+	u8 path[6];		/* PR_PATH_* of each argument */
 };
 
 void pr_syscalls_init(void);

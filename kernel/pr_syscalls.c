@@ -107,16 +107,115 @@ const char *pr_syscall_name(unsigned int idx)
 	return NULL;
 }
 
-/* What the syscalls the hooks look into do, by name, in either ABI. */
+/*
+ * What the syscalls the hooks look into do, by name, in either ABI (their
+ * arguments are in the same order in both). A syscall not listed here has
+ * no relative pathname resolved; one taking a dirfd must be listed with it,
+ * or a relative name would be taken against the cwd instead.
+ */
+#define CWD		PR_PATH_CWD
+#define AT(n)		PR_PATH_AT(n)
+#define P0		{ CWD }			/* f(path, ...) */
+#define P01		{ CWD, CWD }		/* f(path, path, ...) */
+#define P1_CWD		{ 0, CWD }		/* f(x, path, ...) */
+#define AT01		{ 0, AT(0) }		/* f(dfd, path, ...) */
+#define AT01_23		{ 0, AT(0), 0, AT(2) }	/* f(dfd, path, dfd, path) */
 static const struct {
 	const char *name;
 	struct pr_sysdesc desc;
 } pr_desc_by_name[] = {
-	{ "open",	{ .open = PR_OPEN_OPEN } },
-	{ "openat",	{ .open = PR_OPEN_OPENAT } },
-	{ "openat2",	{ .open = PR_OPEN_OPENAT2 } },
-	{ "creat",	{ .open = PR_OPEN_CREAT } },
+	{ "open",		{ PR_OPEN_OPEN,		P0 } },
+	{ "openat",		{ PR_OPEN_OPENAT,	AT01 } },
+	{ "openat2",		{ PR_OPEN_OPENAT2,	AT01 } },
+	{ "creat",		{ PR_OPEN_CREAT,	P0 } },
+	/* f(path, ...), against the cwd */
+	{ "access",		{ 0, P0 } },
+	{ "acct",		{ 0, P0 } },
+	{ "chdir",		{ 0, P0 } },
+	{ "chmod",		{ 0, P0 } },
+	{ "chown",		{ 0, P0 } },
+	{ "chown32",		{ 0, P0 } },
+	{ "chroot",		{ 0, P0 } },
+	{ "execve",		{ 0, P0 } },
+	{ "getxattr",		{ 0, P0 } },
+	{ "lchown",		{ 0, P0 } },
+	{ "lchown32",		{ 0, P0 } },
+	{ "lgetxattr",		{ 0, P0 } },
+	{ "listxattr",		{ 0, P0 } },
+	{ "llistxattr",		{ 0, P0 } },
+	{ "lremovexattr",	{ 0, P0 } },
+	{ "lsetxattr",		{ 0, P0 } },
+	{ "lstat",		{ 0, P0 } },
+	{ "lstat64",		{ 0, P0 } },
+	{ "mkdir",		{ 0, P0 } },
+	{ "mknod",		{ 0, P0 } },
+	{ "oldlstat",		{ 0, P0 } },
+	{ "oldstat",		{ 0, P0 } },
+	{ "readlink",		{ 0, P0 } },
+	{ "removexattr",	{ 0, P0 } },
+	{ "rmdir",		{ 0, P0 } },
+	{ "setxattr",		{ 0, P0 } },
+	{ "stat",		{ 0, P0 } },
+	{ "stat64",		{ 0, P0 } },
+	{ "statfs",		{ 0, P0 } },
+	{ "statfs64",		{ 0, P0 } },
+	{ "swapoff",		{ 0, P0 } },
+	{ "swapon",		{ 0, P0 } },
+	{ "truncate",		{ 0, P0 } },
+	{ "truncate64",		{ 0, P0 } },
+	{ "umount",		{ 0, P0 } },
+	{ "umount2",		{ 0, P0 } },
+	{ "unlink",		{ 0, P0 } },
+	{ "uselib",		{ 0, P0 } },
+	{ "utime",		{ 0, P0 } },
+	{ "utimes",		{ 0, P0 } },
+	/* two pathnames, against the cwd */
+	{ "link",		{ 0, P01 } },
+	{ "mount",		{ 0, P01 } },
+	{ "pivot_root",		{ 0, P01 } },
+	{ "rename",		{ 0, P01 } },
+	/* symlink(target, linkpath): the target is the link's contents */
+	{ "symlink",		{ 0, P1_CWD } },
+	{ "inotify_add_watch",	{ 0, P1_CWD } },
+	{ "quotactl",		{ 0, P1_CWD } },
+	/* f(dfd, path, ...) */
+	{ "execveat",		{ 0, AT01 } },
+	{ "faccessat",		{ 0, AT01 } },
+	{ "faccessat2",		{ 0, AT01 } },
+	{ "fchmodat",		{ 0, AT01 } },
+	{ "fchmodat2",		{ 0, AT01 } },
+	{ "fchownat",		{ 0, AT01 } },
+	{ "file_getattr",	{ 0, AT01 } },
+	{ "file_setattr",	{ 0, AT01 } },
+	{ "fspick",		{ 0, AT01 } },
+	{ "fstatat64",		{ 0, AT01 } },
+	{ "futimesat",		{ 0, AT01 } },
+	{ "getxattrat",		{ 0, AT01 } },
+	{ "listxattrat",	{ 0, AT01 } },
+	{ "mkdirat",		{ 0, AT01 } },
+	{ "mknodat",		{ 0, AT01 } },
+	{ "mount_setattr",	{ 0, AT01 } },
+	{ "name_to_handle_at",	{ 0, AT01 } },
+	{ "newfstatat",		{ 0, AT01 } },
+	{ "open_tree",		{ 0, AT01 } },
+	{ "open_tree_attr",	{ 0, AT01 } },
+	{ "readlinkat",		{ 0, AT01 } },
+	{ "removexattrat",	{ 0, AT01 } },
+	{ "setxattrat",		{ 0, AT01 } },
+	{ "statx",		{ 0, AT01 } },
+	{ "unlinkat",		{ 0, AT01 } },
+	{ "utimensat",		{ 0, AT01 } },
+	{ "utimensat_time64",	{ 0, AT01 } },
+	/* f(dfd, path, dfd, path, ...) */
+	{ "linkat",		{ 0, AT01_23 } },
+	{ "move_mount",		{ 0, AT01_23 } },
+	{ "renameat",		{ 0, AT01_23 } },
+	{ "renameat2",		{ 0, AT01_23 } },
+	/* symlinkat(target, newdfd, linkpath) */
+	{ "symlinkat",		{ 0, { 0, 0, AT(1) } } },
 };
+#undef CWD
+#undef AT
 
 void pr_syscalls_init(void)
 {

@@ -15,6 +15,12 @@ glob-test:
 		-o build/glob_test tests/glob_test.c kernel/pr_glob.c
 	build/glob_test
 
+path-test:
+	@mkdir -p build
+	$(CC) -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+		-o build/path_test tests/path_test.c
+	build/path_test
+
 # Opens a file with a chosen syscall and flags, for the access mode tests.
 open-test:
 	@mkdir -p build
@@ -31,6 +37,7 @@ compat-open-test:
 check: all
 	@mkdir -p build
 	$(MAKE) glob-test
+	$(MAKE) path-test
 	$(MAKE) open-test
 	$(MAKE) compat-open-test
 	tests/run-qemu.sh
@@ -40,4 +47,4 @@ clean:
 	$(MAKE) -C user clean
 	rm -rf build
 
-.PHONY: all module user glob-test open-test compat-open-test check clean
+.PHONY: all module user glob-test path-test open-test compat-open-test check clean

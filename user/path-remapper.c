@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "../include/path_remapper.h"
+#include "../kernel/pr_path.h"
 
 #define DEVICE "/dev/" PR_DEVICE_NAME
 
@@ -437,6 +438,35 @@ static bool next_match(int fd, struct pr_match *m)
 	return false;
 }
 
+/*
+ * @path as the module matches a syscall's pathname: the absolute path it
+ * names, from our cwd if relative, normalised like pr_path_normalize() in
+ * the kernel. NULL if it can't be (".." after a named component, say): the
+ * kernel then doesn't match a relative name, and an absolute one as given.
+ */
+static char *match_path(const char *path)
+{
+	char cwd[PATH_MAX], *buf;
+
+	if (path[0] == '/') {
+		buf = strdup(path);
+		if (!buf)
+			die("%s", "out of memory");
+		if (pr_path_unclean(path) && pr_path_normalize(buf, 0))
+			strcpy(buf, path);
+		return buf;
+	}
+	if (!getcwd(cwd, sizeof(cwd)))
+		die("%s", "getcwd");
+	buf = xcalloc(strlen(cwd) + strlen(path) + 2);
+	sprintf(buf, "%s/%s", strcmp(cwd, "/") ? cwd : "", path);
+	if (!*path || pr_path_normalize(buf, strlen(cwd))) {
+		free(buf);
+		return NULL;
+	}
+	return buf;
+}
+
 static int cmd_check(const char *path, const char *exe, const char *cmdline,
 		     const char *pid, const char *syscall, bool compat)
 {
@@ -449,7 +479,13 @@ static int cmd_check(const char *path, const char *exe, const char *cmdline,
 	struct pr_info info;
 	int fd = open_device(O_RDONLY);
 
-	copy_str(m->path, path, "path");
+	char *as = match_path(path);
+
+	if (!as) {
+		errno = 0;
+		die("can't tell what '%s' names: the kernel doesn't match it", path);
+	}
+	copy_str(m->path, as, "path");
 	if (pid) {
 		read_process(pid, m->exe, m->cmdline);
 		m->flags = PR_MATCH_HAVE_EXE | PR_MATCH_HAVE_CMDLINE;
@@ -478,6 +514,8 @@ static int cmd_check(const char *path, const char *exe, const char *cmdline,
 	}
 	puts("{");
 	json_kv_str(2, "path", path, false);
+	/* The absolute path rules are matched against. */
+	json_kv_str(2, "matched_as", as, false);
 	json_key(2, "syscall");
 	if (syscall) {
 		/* nr is the syscall's number in its own ABI. */
@@ -547,6 +585,7 @@ static int cmd_check(const char *path, const char *exe, const char *cmdline,
 
 	remapped_found = remapped != NULL;
 	free(remapped);
+	free(as);
 	free(ri);
 	free(m);
 	free(next);
