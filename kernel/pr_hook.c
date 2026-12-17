@@ -27,6 +27,7 @@
 #include <linux/dcache.h>
 #include <linux/err.h>
 #include <linux/fcntl.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/kprobes.h>
@@ -314,7 +315,8 @@ static bool pr_scope_ok(const struct pr_rule *r, int *host)
  * access mode, the exe/cmdline globs, and scope), any action=pass one, else
  * the first. A pass rule wins wherever it is in the file, so once a remap
  * rule has matched, the rest are still searched for a pass rule when the
- * config has one.
+ * config has one. A pass rule that would match but for an exe or command
+ * line that couldn't be read means no rule: the access is left alone.
  * Returns the rule and stores its index in *idx, or NULL. Caller must hold
  * rcu_read_lock() and provide scratch @s (also used for the exe/cmdline text).
  */
@@ -325,16 +327,21 @@ static struct pr_rule *pr_find_rule(struct pr_config *cfg, const char *path,
 	struct mm_struct *mm = current->mm;
 	const char *exe = NULL, *cmdline;
 	struct pr_rule *found = NULL;
+	bool unknown, undecided = false;
 	struct file *exe_file;
 	unsigned int i;
 	u32 cls = pr_open_access(nr);
 	int host = -1;
 
-	exe_file = rcu_dereference(mm->exe_file);
+	/* struct file is SLAB_TYPESAFE_BY_RCU: without a reference, an exe_file
+	 * replaced meanwhile (exec, PR_SET_MM_EXE_FILE) could be reused under
+	 * us. get_file_rcu() takes one only on the file still installed. */
+	exe_file = get_file_rcu(&mm->exe_file);
 	if (exe_file) {
 		exe = file_path(exe_file, s->exe, sizeof(s->exe));
 		if (IS_ERR(exe))
 			exe = NULL;
+		fput(exe_file);
 	}
 	cmdline = read_cmdline(mm, s->cmdline, sizeof(s->cmdline));
 
@@ -354,14 +361,21 @@ static struct pr_rule *pr_find_rule(struct pr_config *cfg, const char *path,
 					  &s->glob) != 1)
 			continue;
 		/* Process globs: an empty glob matches anything; a non-empty
-		 * one needs the corresponding value, which is skipped (no
-		 * match) when it could not be recovered. */
-		if (*eg && (!exe || !glob_ok(eg, exe, false, &s->glob)))
+		 * one needs the corresponding value. One that couldn't be
+		 * recovered (the command line's pages not resident, say)
+		 * matches no remap rule, and leaves a pass rule undecided. */
+		unknown = (*eg && !exe) || (*cg && !cmdline);
+		if (*eg && exe && !glob_ok(eg, exe, false, &s->glob))
 			continue;
-		if (*cg && (!cmdline || !glob_ok(cg, cmdline, false, &s->glob)))
+		if (*cg && cmdline && !glob_ok(cg, cmdline, false, &s->glob))
 			continue;
 		if (!pr_scope_ok(r, &host))
 			continue;
+		if (unknown) {
+			if (r->action == PR_ACTION_PASS)
+				undecided = true;
+			continue;
+		}
 
 		if (r->action == PR_ACTION_PASS) {
 			*idx = i;
@@ -374,6 +388,10 @@ static struct pr_rule *pr_find_rule(struct pr_config *cfg, const char *path,
 				break;
 		}
 	}
+	/* A pass rule that may apply wins as surely as one that does: rather
+	 * than remap what it may exempt, leave the access alone. */
+	if (found && undecided)
+		return NULL;
 	return found;
 }
 
