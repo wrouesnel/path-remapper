@@ -551,6 +551,18 @@ static struct kretprobe pr_getname_kretprobe = {
 	.handler	= pr_ret_getname,
 };
 
+/* Calls in flight the getname kretprobe tracks, at least and per CPU. */
+#define PR_GETNAME_MIN_ACTIVE		256
+#define PR_GETNAME_ACTIVE_PER_CPU	64
+
+static bool pr_getname_registered;
+
+u64 pr_hooks_missed(void)
+{
+	return READ_ONCE(pr_getname_registered) ?
+		(u64)READ_ONCE(pr_getname_kretprobe.nmissed) : 0;
+}
+
 static void pr_free_scratch(void)
 {
 	unsigned int cpu;
@@ -596,6 +608,17 @@ int pr_hooks_init(void)
 	 * exists, and getname_flags() otherwise. Both return the struct
 	 * filename the handler wants.
 	 */
+	/*
+	 * A kretprobe tracks each call in flight with an instance from a fixed
+	 * pool, by default max(10, 2 * CPUs), and a call that finds the pool
+	 * empty is not seen at all: its path is not redirected. getname_flags()
+	 * sleeps (it allocates, and copying the name from userspace can fault),
+	 * so far more calls than CPUs can be in it at once. Size the pool for
+	 * that, and report the calls missed anyway (PR_IOC_INFO).
+	 */
+	pr_getname_kretprobe.maxactive = max_t(int, PR_GETNAME_MIN_ACTIVE,
+					       PR_GETNAME_ACTIVE_PER_CPU *
+					       num_possible_cpus());
 	pr_getname_kretprobe.kp.symbol_name = "getname_flags.part.0";
 	ret = register_kretprobe(&pr_getname_kretprobe);
 	if (ret) {
@@ -609,8 +632,10 @@ int pr_hooks_init(void)
 		goto err_kprobes;
 	}
 
-	pr_info("intercepting syscalls (vfs_open/read/write, %s)\n",
-		pr_getname_kretprobe.kp.symbol_name);
+	pr_getname_registered = true;
+	pr_info("intercepting syscalls (vfs_open/read/write, %s, %d in flight)\n",
+		pr_getname_kretprobe.kp.symbol_name,
+		pr_getname_kretprobe.maxactive);
 	return 0;
 
 err_kprobes:
@@ -628,6 +653,7 @@ void pr_hooks_exit(void)
 	if (!pr_scratch)
 		return;
 	unregister_kretprobe(&pr_getname_kretprobe);
+	pr_getname_registered = false;
 	for (i = 0; i < ARRAY_SIZE(pr_kprobes); i++)
 		unregister_kprobe(&pr_kprobes[i]);
 	/* unregister_k*probe() waits for running handlers, so freeing the

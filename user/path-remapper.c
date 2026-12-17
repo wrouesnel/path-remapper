@@ -238,7 +238,10 @@ static void print_config(int indent, const struct pr_info *info, bool last)
 	json_kv_uint(indent + 2, "rule_count", info->nr_rules, false);
 	/* Syscalls the kernel has logged as touching a matching file. */
 	json_kv_u64(indent + 2, "matches",
-		    (unsigned long long)info->nr_matches, true);
+		    (unsigned long long)info->nr_matches, false);
+	/* Path-taking syscalls the redirect missed under load (should be 0). */
+	json_kv_u64(indent + 2, "missed",
+		    (unsigned long long)info->nr_missed, true);
 	printf("%*s}%s\n", indent, "", last ? "" : ",");
 }
 

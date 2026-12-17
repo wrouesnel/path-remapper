@@ -515,6 +515,7 @@ static long pr_ioctl_info(void __user *arg)
 	info->abi_version = PR_ABI_VERSION;
 	info->nr_syscalls = PR_NR_SYSCALLS;
 	info->nr_matches = atomic64_read(&pr_matches);
+	info->nr_missed = pr_hooks_missed();
 
 	rcu_read_lock();
 	cfg = pr_config_rcu();

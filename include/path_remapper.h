@@ -23,7 +23,7 @@ typedef uint64_t __u64;
 #define PR_DEVICE_NAME		"path-remapper"
 #define PR_DEFAULT_CONFIG	"/etc/path-remapper"
 #define PR_CONFIG_ENV		"PATH_REMAPPER_CONFIG"
-#define PR_ABI_VERSION		6
+#define PR_ABI_VERSION		7
 
 /*
  * Every string field (including the terminating NUL) fits in this. Rules
@@ -131,6 +131,10 @@ struct pr_info {
 	__u32 nr_syscalls;		/* out: syscall numbers are < this */
 	__u64 nr_matches;		/* out: syscalls logged since load */
 	char source[PR_STR_MAX];	/* out: file the rules came from */
+	/* out: path-taking syscalls the redirect hook missed since load,
+	 * because more were in getname_flags() at once than it can track:
+	 * their paths were not redirected (nor exempted). */
+	__u64 nr_missed;
 };
 
 struct pr_rule_info {

@@ -60,6 +60,10 @@ void pr_account_match(void);
 int pr_hooks_init(void);
 void pr_hooks_exit(void);
 
+/* getname_flags() calls the redirect hook missed because every kretprobe
+ * instance was in use: their paths were not redirected. */
+u64 pr_hooks_missed(void);
+
 /* The longest remapped path (NUL included) the redirect can always put in
  * place of a syscall's pathname on this kernel (pr_hook.c). */
 size_t pr_name_buf_min(void);
