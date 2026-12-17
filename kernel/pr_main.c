@@ -34,6 +34,7 @@
 #include <linux/capability.h>
 #include <linux/ctype.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/kernel.h>
 #include <linux/kernel_read_file.h>
 #include <linux/miscdevice.h>
@@ -397,6 +398,33 @@ static struct pr_config *pr_parse(const char *buf, size_t size)
 	return cfg;
 }
 
+/*
+ * @path as an absolute path, allocated: a later reload re-reads the source,
+ * from another process's cwd. A relative path is taken against the current
+ * process's cwd; an absolute one is kept as given (not resolved, so a
+ * symlinked config is re-read through the symlink).
+ */
+static char *pr_abs_path(const char *path)
+{
+	struct path pwd;
+	char *buf, *dir, *abs;
+
+	if (path[0] == '/')
+		return kstrdup(path, GFP_KERNEL);
+	buf = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!buf)
+		return NULL;
+	get_fs_pwd(current->fs, &pwd);
+	dir = d_path(&pwd, buf, PATH_MAX);
+	path_put(&pwd);
+	if (IS_ERR(dir))
+		abs = kstrdup(path, GFP_KERNEL);
+	else
+		abs = kasprintf(GFP_KERNEL, "%s/%s", dir, path);
+	kfree(buf);
+	return abs;
+}
+
 static struct pr_config *pr_load_file(const char *path)
 {
 	struct pr_config *cfg;
@@ -426,7 +454,7 @@ static struct pr_config *pr_load_file(const char *path)
 		return cfg;
 	}
 
-	cfg->source = kstrdup(path, GFP_KERNEL);
+	cfg->source = pr_abs_path(path);
 	if (!cfg->source) {
 		pr_config_free(cfg);
 		return ERR_PTR(-ENOMEM);

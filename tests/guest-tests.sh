@@ -175,6 +175,15 @@ run param path-remapper --dump
 expect_out '"source": "/tmp/param.conf"' "config_path takes precedence over the environment"
 unload
 
+# A relative config path is the loader's: a reload from elsewhere re-reads it.
+(cd /tmp && env PATH_REMAPPER_CONFIG=param.conf insmod $KO)
+RC=$?; expect_rc 0 "insmod with a relative config path"
+run param_rel path-remapper --dump
+expect_out '"source": "/tmp/param.conf"' "relative config path stored as absolute"
+run param_rel_reload sh -c 'cd / && path-remapper --reload'
+expect_rc 0 "reload of a relative config path from another directory"
+unload
+
 # --- 4. errors ----------------------------------------------------------------
 env PATH_REMAPPER_CONFIG=/tmp/does-not-exist insmod $KO 2>/dev/null
 RC=$?; [ $RC -ne 0 ] && pass "insmod fails for missing env file" || { fail "insmod succeeded for missing env file"; unload; }
