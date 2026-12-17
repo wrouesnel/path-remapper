@@ -60,6 +60,10 @@ void pr_account_match(void);
 int pr_hooks_init(void);
 void pr_hooks_exit(void);
 
+/* The longest remapped path (NUL included) the redirect can always put in
+ * place of a syscall's pathname on this kernel (pr_hook.c). */
+size_t pr_name_buf_min(void);
+
 /* The host scope (pr_hook.c): pr_scope_init() records the loading process's
  * root as the host's, from init_module(); pr_scope_exit() drops it. */
 void pr_scope_init(void);

@@ -419,6 +419,29 @@ out:
 }
 
 /*
+ * Bytes available at fn->name, the terminating NUL included, for the in-place
+ * overwrite. getname_flags() copies a name that fits into the embedded
+ * buffer after the struct filename header (fn->iname), and only a longer
+ * one into a separate PATH_MAX buffer. The embedded buffer is the rest of
+ * a PATH_MAX allocation on older kernels (6.8 to 6.17). Since 7.0 it is
+ * EMBEDDED_NAME_MAX, declared in <linux/fs.h>: struct filename is 192
+ * bytes, which leaves under 170 for the name.
+ */
+size_t pr_name_buf_min(void)
+{
+#ifdef EMBEDDED_NAME_MAX
+	return EMBEDDED_NAME_MAX;
+#else
+	return PATH_MAX - offsetof(struct filename, iname);
+#endif
+}
+
+static size_t pr_name_capacity(const struct filename *fn)
+{
+	return fn->name == fn->iname ? pr_name_buf_min() : PATH_MAX;
+}
+
+/*
  * Redirection hook: @fn holds the pathname of a path-taking syscall, freshly
  * copied from userspace into a kernel buffer, before it is resolved. If a
  * rule matches, overwrite that buffer with the remapped path.
@@ -459,10 +482,15 @@ static void pr_redirect(struct filename *fn)
 	}
 
 	remapped = r->field[F_REMAPPED];
-	/* getname_flags() allocates a PATH_MAX buffer for fn->name; a config
-	 * field is always shorter, but guard the in-place overwrite anyway. */
-	if (strlen(remapped) >= PATH_MAX)
+	/* The rule's remapped path replaces fn->name in place, so it must fit
+	 * the buffer getname_flags() copied the name into. The parser refuses
+	 * remapped paths that can't fit the smaller (embedded) buffer, so this
+	 * only guards against a kernel laid out other than expected. */
+	if (strlen(remapped) >= pr_name_capacity(fn)) {
+		pr_warn_ratelimited("remapped path of rule %u (line %u) doesn't fit the kernel's name buffer; not redirected\n",
+				    idx, r->line);
 		goto out;
+	}
 
 	if (READ_ONCE(log_hits)) {
 		sysname = pr_syscall_name(nr);

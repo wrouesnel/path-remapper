@@ -315,6 +315,12 @@ static struct pr_rule *pr_parse_line(const char *line, size_t len,
 		else
 			pr_err("line %u: empty remapped path\n", lineno);
 		ret = -EINVAL;
+	} else if (!ret && flen[F_REMAPPED] >= pr_name_buf_min()) {
+		/* It is written over the syscall's own copy of its pathname,
+		 * which on this kernel may hold no more. */
+		pr_err("line %u: remapped path longer than %zu bytes, the most this kernel can substitute\n",
+		       lineno, pr_name_buf_min() - 1);
+		ret = -ENAMETOOLONG;
 	}
 	if (ret) {
 		kfree(rule);
